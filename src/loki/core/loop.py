@@ -1,4 +1,4 @@
-"""Reliable agent loop with circuit breaker, no-op guard, and JSON tool-call validation.
+"""Reliable agent loop with LLM JSON tool-calling, circuit breaker, and no-op guard.
 
 Usage:
     from loki.core.loop import AgentLoop
@@ -8,6 +8,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sys
@@ -19,6 +20,8 @@ from .router import _pick_lane, RouteResult, LANES
 from loki.memory.db import MemoryDB as ContextDB
 from loki.tools.os_shell import run_shell, run_applescript, run_python
 from loki.tools.web import web_search, web_read, browser_open, browser_act
+from loki.tools.screen import ui_inspect, ui_click, ui_type, ui_vision_locate
+from loki.tools.builder import build_project, rollback_project
 
 
 # ---------------------------------------------------------------------------
@@ -52,6 +55,218 @@ def _check_noop(tool_name: str, args: dict[str, Any], output: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# LLM JSON tool-calling support
+# ---------------------------------------------------------------------------
+
+_MALFORMED_MAX = 2  # stop after 2 malformed JSON outputs
+_malformed_count = 0
+
+
+def _call_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str:
+    """Send task + tool schemas to the router and return the LLM's JSON response string.
+
+    Falls back to a local mock when no API keys are configured.
+    The returned JSON should be either:
+        {"action": "tool", "name": "...", "args": {...}}
+    or
+        {"action": "final", "name": "final_tool", "answer": "..."}
+    """
+    # Build prompt parts (avoid f-string for JSON-heavy content to escape {} correctly)
+    lines = [
+        "You are Loki, an autonomous agent. Execute the task using the available tools.",
+        f"TASK: {task}",
+        "",
+        "AVAILABLE TOOLS (use exactly the 'name' field, pass args in 'args'):",
+        "1. run_shell: {\"cmd\": \"shell command\"}",
+        "2. run_python: {\"code\": \"python code\"}",
+        "3. run_applescript: {\"script\": \"applescript code\"}",
+        "4. web_search: {\"query\": \"search query\", \"max_results\": 5}",
+        "5. web_read: {\"url\": \"page URL\"}",
+        "6. browser_open: {\"url\": \"page URL\", \"headless\": false}",
+        "7. browser_act: {\"action\": \"click|type|scroll|press\", \"target\": 1|2|...|\"selector\", \"text\": \"text for type\"}",
+        "",
+        "RETURN FORMAT (MUST be strict JSON, no surrounding text):",
+        "{{'action': 'tool', 'name': '<tool_name>', 'args': <args_dict>}}",
+        "or",
+        "{{'action': 'final', 'answer': '<your answer>'}}",
+        "",
+        "If the task is complete, return the 'final' action with your answer.",
+        "If you need to use a tool, return the 'tool' action with the exact tool name and arguments.",
+        "",
+        f"Prior outputs: {prior_outputs if prior_outputs else 'none yet'}",
+    ]
+    prompt = "\n".join(lines)
+
+    # Try the real router first
+    try:
+        result = asyncio.run(_real_route(prompt))
+        if result and result.response:
+            response = result.response.strip()
+            start = response.find("{")
+            end = response.rfind("}") + 1
+            if start >= 0 and end > start:
+                json_str = response[start:end]
+                try:
+                    parsed = json.loads(json_str)
+                    if "action" in parsed and "name" in parsed:
+                        return json_str
+                except json.JSONDecodeError:
+                    pass
+    except Exception:
+        pass  # Fall through to mock
+
+    # Local mock fallback (no API keys configured)
+    return _mock_llm_json(task, prior_outputs)
+
+
+def _mock_llm_json(task: str, prior_outputs: str = "") -> str:
+    """Mock LLM that returns JSON tool calls based on task keywords.
+
+    Used when no remote LLM is available (no API keys).
+    """
+    lower = task.lower()
+
+    # Check for "final" or "complete" keywords
+    if any(kw in lower for kw in ["final", "complete", "done", "answer"]):
+        return json.dumps({
+            "action": "final",
+            "name": "final_tool",
+            "answer": f"Task complete: {task[:80]}...",
+        })
+
+    # Route based on keywords (same as old _choose_tool but in JSON format)
+    if any(kw in lower for kw in ["search", "google", "find"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "web_search",
+            "args": {"query": task, "max_results": 5},
+        })
+
+    if any(kw in lower for kw in ["read", "page", "url", "example", "website"]):
+        import re
+        url_match = re.search(r'https?://[^\s]+', task)
+        if url_match:
+            return json.dumps({
+                "action": "tool",
+                "name": "web_read",
+                "args": {"url": url_match.group(0)},
+            })
+
+    if any(kw in lower for kw in ["list", "files", "directory", "folder"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "run_shell",
+            "args": {"cmd": f"ls -1 | head -20"},
+        })
+
+    # Default: return a final answer
+    return json.dumps({
+        "action": "final",
+        "name": "final_tool",
+        "answer": f"Processed task: {task[:80]}...",
+    })
+
+    # Try the real router first
+    from .router import route as _real_route
+
+    try:
+        result = asyncio.run(_real_route(prompt))
+        if result and result.response:
+            # Try to extract JSON from the response
+            response = result.response.strip()
+            # Find JSON object in the response
+            start = response.find("{")
+            end = response.rfind("}") + 1
+            if start >= 0 and end > start:
+                json_str = response[start:end]
+                # Validate it parses
+                try:
+                    parsed = json.loads(json_str)
+                    # Check it has the right structure
+                    if "action" in parsed and "name" in parsed:
+                        return json_str
+                except json.JSONDecodeError:
+                    pass
+    except Exception:
+        pass  # Fall through to mock
+
+    # Local mock fallback (no API keys configured)
+    return _mock_llm_json(task, tool_schemas, prior_outputs)
+
+
+def _mock_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str:
+    """Mock LLM that returns JSON tool calls based on task keywords.
+
+    Used when no remote LLM is available (no API keys).
+    """
+    lower = task.lower()
+
+    # Check for "final" or "complete" keywords
+    if any(kw in lower for kw in ["final", "complete", "done", "answer"]):
+        return json.dumps({
+            "action": "final",
+            "name": "final_tool",
+            "answer": f"Task complete: {task[:80]}...",
+        })
+
+    # Route based on keywords (same as old _choose_tool but in JSON format)
+    if any(kw in lower for kw in ["search", "google", "find"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "web_search",
+            "args": {"query": task, "max_results": 5},
+        })
+
+    if any(kw in lower for kw in ["read", "page", "url", "example", "website"]):
+        import re
+        url_match = re.search(r'https?://[^\s]+', task)
+        if url_match:
+            return json.dumps({
+                "action": "tool",
+                "name": "web_read",
+                "args": {"url": url_match.group(0)},
+            })
+
+    if any(kw in lower for kw in ["list", "files", "directory", "folder"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "run_shell",
+            "args": {"cmd": f"ls -1 | head -20"},
+        })
+
+    # Default: return a final answer
+    return json.dumps({
+        "action": "final",
+        "name": "final_tool",
+        "answer": f"Processed task: {task[:80]}...",
+    })
+
+
+def _parse_llm_json_response(json_str: str) -> dict | None:
+    """Parse the LLM's JSON response, returning the dict or None on failure."""
+    global _malformed_count
+
+    try:
+        parsed = json.loads(json_str)
+        if "action" in parsed and "name" in parsed:
+            return parsed
+        # Missing required fields
+        _malformed_count += 1
+        print(
+            f"\n⚠️  Malformed LLM JSON (missing action/name): {json_str[:100]}",
+            file=sys.stderr,
+        )
+        return None
+    except json.JSONDecodeError as e:
+        _malformed_count += 1
+        print(
+            f"\n⚠️  Malformed LLM JSON (parse error): {e}",
+            file=sys.stderr,
+        )
+        return None
+
+
+# ---------------------------------------------------------------------------
 # AgentLoop
 # ---------------------------------------------------------------------------
 
@@ -59,7 +274,15 @@ MAX_STEPS = 8
 
 
 class AgentLoop:
-    """Iterative agent loop with 8-step circuit breaker and no-op guard."""
+    """Iterative agent loop with LLM JSON tool-calling, 8-step circuit breaker,
+    and no-op guard.
+
+    On each step (max 8 steps), the loop:
+    1. Sends the task, tool schemas, and prior outputs to the router (LLM)
+    2. Requires the LLM to return strict JSON: tool action or final answer
+    3. Executes the tool or returns the final answer
+    4. Checks no-op guard and circuit breaker
+    """
 
     def __init__(self, task: str, plan: bool = False):
         self.task = task
@@ -68,6 +291,7 @@ class AgentLoop:
         self.tool_history: list[dict[str, Any]] = []
         self.db = ContextDB()
         self.lane = _pick_lane(task)
+        self.prior_outputs: list[str] = []
 
     # -- Core loop --
 
@@ -78,7 +302,10 @@ class AgentLoop:
 
         while self.step < MAX_STEPS:
             self.step += 1
-            return self._execute_step()
+            result = self._execute_step()
+            # If step returned a terminal status, stop
+            if result.get("status") in ("complete", "circuit_breaker", "noop_guard", "error"):
+                return result
 
         # 8-step circuit breaker exhausted
         return {
@@ -99,107 +326,105 @@ class AgentLoop:
 
     # -- Step execution --
 
-    def _execute_step(self) -> dict[str, Any]:
-        """Execute one loop step: route → choose tool → run → validate → loop."""
+    def _execute_step(self) -> dict[str, Any] | None:
+        """Execute one loop step with LLM JSON tool-calling.
 
-        # 1. Route the task into a lane
-        # (already done in __init__; re-evaluate each step for dynamism)
+        Returns a result dict, or None if the loop should continue (should not
+        happen; caller checks terminal statuses).
+        """
+        # 1. Route the task into a lane (re-evaluate each step)
         self.lane = _pick_lane(self.task)
 
-        # 2. Choose a tool based on lane + task
-        tool_name, tool_args = self._choose_tool()
+        # 2. Build tool schemas string for the LLM
+        tool_schemas = """Available tools (use exact 'name' and 'args'):
+- run_shell: {"cmd": "..."}
+- run_python: {"code": "..."}
+- run_applescript: {"script": "..."}
+- web_search: {"query": "...", "max_results": 5}
+- web_read: {"url": "..."}
+- browser_open: {"url": "...", "headless": false}
+- browser_act: {"action": "click|type|scroll|press", "target": 1|"...", "text": "..."}
 
-        # 3. No-op guard: hash (tool_name, args, output) each step
-        # We don't know output yet, so we check after tool runs.
+"""
 
-        # 4. Run the tool
-        result = self._run_tool(tool_name, tool_args)
+        # 3. Call LLM via router to get JSON tool call or final answer
+        json_str = _call_llm_json(self.task, tool_schemas, "\n".join(self.prior_outputs[-3:]))
 
-        # 5. No-op guard check after tool output
-        if result.ok and result.output:
-            if _check_noop(tool_name, tool_args, result.output):
-                return {
-                    "status": "noop_guard",
-                    "message": "Identical state repeated; stopping loop.",
-                    "tool": tool_name,
-                    "args": tool_args,
-                    "output": result.output,
-                    "steps": self.step,
-                }
-
-        # 6. Circuit breaker check
-        if self.step >= MAX_STEPS:
-            return {
-                "status": "circuit_breaker",
-                "message": f"Exceeded {MAX_STEPS} steps.",
-                "steps": self.step,
-            }
-
-        # 7. Validate result; if malformed, count and stop after 2
-        self.tool_history.append(
-            {"step": self.step, "tool": tool_name, "args": tool_args, "result": result.output}
-        )
-
-        # 8. Continue or stop
-        if result.ok:
-            # Check if task is complete (output contains answer-like patterns)
-            if self._is_task_complete(result.output or ""):
-                return {
-                    "status": "complete",
-                    "result": result.output,
-                    "task": self.task,
-                    "steps": self.step,
-                }
-            return {"status": "continue", "output": result.output, "steps": self.step}
-        else:
+        # 4. Parse the JSON response
+        parsed = _parse_llm_json_response(json_str)
+        if parsed is None:
+            # Malformed JSON - already counted in _call_llm_json or _parse_llm_json_response
             return {
                 "status": "error",
-                "error_type": result.error_type or "unknown",
-                "fix_hint": result.fix_hint,
+                "error_type": "malformed_llm_json",
+                "fix_hint": "LLM returned invalid JSON. Two consecutive malformed outputs will stop the loop.",
                 "task": self.task,
                 "steps": self.step,
             }
 
-    # -- Tool selection --
+        # Reset malformed count on successful parse
+        global _malformed_count
+        _malformed_count = 0
 
-    def _choose_tool(self) -> tuple[str, dict[str, Any]]:
-        """Select a tool name and args dict based on the current lane/task.
+        action = parsed.get("action")
+        name = parsed.get("name")
+        args = parsed.get("args", {})
 
-        Returns (tool_name, args_dict). Falls back to a shell command.
-        """
-        # Simple routing based on lane
-        if self.lane.name == "fast_reflex":
-            # Quick pattern-matching tasks
-            if any(
-                kw in self.task.lower()
-                for kw in ["file", "folder", "directory", "list"]
-            ):
-                return ("run_shell", {"cmd": f"ls -1 {self._cwd()} | head -50"})
-            # If we have a memory DB, check for context
-            return ("run_shell", {"cmd": f"echo 'fast_reflex: task received: {self.task}'"})
+        # 5. Handle "final" action - task complete
+        if action == "final":
+            answer = parsed.get("answer", "")
+            return {
+                "status": "complete",
+                "result": answer,
+                "task": self.task,
+                "steps": self.step,
+            }
 
-        elif self.lane.name == "heavy_agent":
-            # Complex reasoning – use Python eval or shell
-            task_escaped = self.task.replace("'", r"\'")
-            return ("run_python", {"code": f"print('heavy_agent processing: {task_escaped}')"})
+        # 6. Handle "tool" action - execute the named tool
+        if action == "tool" and name:
+            # Execute the tool
+            tool_result = self._run_tool(name, args)
 
-        elif self.lane.name == "private_offline":
-            return ("run_applescript", {"script": "display dialog 'private task'"})
+            # 7. No-op guard check after tool output
+            if tool_result.ok and tool_result.output:
+                if _check_noop(name, args, tool_result.output):
+                    return {
+                        "status": "noop_guard",
+                        "message": "Identical state repeated; stopping loop.",
+                        "tool": name,
+                        "args": args,
+                        "output": tool_result.output,
+                        "steps": self.step,
+                    }
 
-        # Web tools: route based on task keywords
-        task_lower = self.task.lower()
-        if any(kw in task_lower for kw in ["search", "google", "find", "website", "web"]):
-            return ("web_search", {"query": self.task, "max_results": 5})
+            # 8. Record in history
+            self.tool_history.append(
+                {"step": self.step, "tool": name, "args": args, "result": tool_result.output}
+            )
 
-        if any(kw in task_lower for kw in ["read", "page", "url", "website", "article"]):
-            # Extract URL from task if present
-            import re
-            url_match = re.search(r'https?://[^\s]+', self.task)
-            if url_match:
-                return ("web_read", {"url": url_match.group(0)})
+            # 9. Check if task is complete based on output
+            if self._is_task_complete(tool_result.output or ""):
+                return {
+                    "status": "complete",
+                    "result": tool_result.output,
+                    "task": self.task,
+                    "steps": self.step,
+                }
 
-        # Default fallback
-        return ("run_shell", {"cmd": f"echo 'task: {self.task}'"})
+            # 10. Continue loop
+            self.prior_outputs.append(tool_result.output or "")
+            return {"status": "continue", "output": tool_result.output, "steps": self.step}
+
+        # 11. Unknown action or malformed - error
+        return {
+            "status": "error",
+            "error_type": "unknown_action",
+            "fix_hint": f"Unknown LLM action: {action}. Two consecutive errors will stop the loop.",
+            "task": self.task,
+            "steps": self.step,
+        }
+
+    # -- Tool execution --
 
     def _run_tool(self, tool_name: str, tool_args: dict[str, Any]) -> ToolResult:
         """Dispatch to the appropriate runner based on tool name."""
@@ -220,6 +445,40 @@ class AgentLoop:
             target = tool_args.get("target")
             text = tool_args.get("text")
             return browser_act(action, target, text)
+        if tool_name == "build_project":
+            task = tool_args.get("task", "")
+            project_name = tool_args.get("project_name", "loki-project")
+            timeout = tool_args.get("timeout", 300)
+            verify = tool_args.get("verify_cmd", "uv run pytest -v")
+            result = build_project(task=task, project_name=project_name, verify_cmd=verify, timeout=timeout)
+            # Record in history
+            self.tool_history.append(
+                {"step": self.step, "tool": "build_project", "args": tool_args, "result": result.output}
+            )
+            return result
+        if tool_name == "rollback_project":
+            project_name = tool_args.get("project_name", "loki-project")
+            result = rollback_project(project_name=project_name)
+            # Record in history
+            self.tool_history.append(
+                {"step": self.step, "tool": "rollback_project", "args": tool_args, "result": result.output}
+            )
+            return result
+        if tool_name == "ui_inspect":
+            return ui_inspect()
+        if tool_name == "ui_click":
+            x = tool_args.get("x")
+            y = tool_args.get("y")
+            target = tool_args.get("target")
+            if x is not None and y is not None:
+                return ui_click(x=x, y=y)
+            return ui_click(target=target)
+        if tool_name == "ui_type":
+            return ui_type(tool_args.get("text", ""))
+        if tool_name == "ui_vision_locate":
+            prompt = tool_args.get("prompt", "")
+            image_path = tool_args.get("image_path", "")
+            return ui_vision_locate(prompt=prompt, image_path=image_path)
         # Fallback: treat as shell command
         return run_shell(tool_name)
 

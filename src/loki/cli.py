@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import config, add_preference
 from .core.daemon import get_daemon, reset_daemon
 from .core.router import route
+from .voice import say, listen
 
 
 def doctor_cmd() -> int:
@@ -128,36 +129,6 @@ async def _route_through_llm(text: str) -> str:
     return f"Loki (fallback): I heard '{text}' but got no response."
 
 
-def prompt_cmd(text: str | None = None) -> int:
-    """Chat prompt – route text through the LLM router and print the response.
-
-    If *text* is given via command‑line, send it to the LLM router and print
-    the model's response. Otherwise fall back to an interactive input loop
-    (limited).
-    """
-    if text is None:
-        # Interactive mode – just echo for now
-        user = input("Loki> ")
-        if not user.strip():
-            print("Please say something.", file=sys.stderr)
-            return 1
-        print(f"Loki heard: {user}")
-        return 0
-
-    # Non‑interactive: use LLM router (daemon integration coming later)
-    try:
-        chunk = asyncio.run(_route_through_llm(text))
-        print(chunk)
-    except Exception as exc:
-        print(f"LLM routing error: {exc}", file=sys.stderr)
-        print(f"Loki heard: {text}")
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# Memory CLI subcommands
-# ---------------------------------------------------------------------------
-
 def memory_store(text: str) -> int:
     """Store *text* in conversation memory as a user prompt."""
     from loki.memory import get_db
@@ -193,36 +164,88 @@ def memory_recall(query: str, limit: int = 5) -> int:
     return 0
 
 
-def memory_history(limit: int = 20) -> int:
-    """Show the most recent conversation turns from memory."""
-    from loki.memory import get_db
+def prompt_cmd(text: str | None = None) -> int:
+    """Chat prompt – route text through the LLM router and print the response.
 
-    db = get_db()
-    turns = db.history(limit=limit)
-    if not turns:
-        print("No conversation history found.")
+    If *text* is given via command‑line, send it to the LLM router and print
+    the model's response. Otherwise fall back to an interactive input loop
+    (limited).
+    """
+    if text is None:
+        # Interactive mode – just echo for now
+        user = input("Loki> ")
+        if not user.strip():
+            print("Please say something.", file=sys.stderr)
+            return 1
+        print(f"Loki heard: {user}")
         return 0
-    print(f"Last {len(turns)} conversation turn(s):")
-    for turn in turns:
-        # turn.timestamp is already an isoformat string from the DB
-        ts = (
-            turn.timestamp[:16]
-            if isinstance(turn.timestamp, str) and len(turn.timestamp) > 16
-            else ("?/??" if not hasattr(turn, "timestamp") or turn.timestamp is None else str(turn.timestamp)[:16])
-        )
-        role_label = "User" if turn.role == "user" else "Assistant"
-        content_preview = (
-            turn.content[:60] + ("…" if len(turn.content) > 60 else "")
-        )
-        print(f"  [{ts}] {role_label}: {content_preview}")
+
+    # Non‑interactive: use LLM router (daemon integration coming later)
+    try:
+        chunk = asyncio.run(_route_through_llm(text))
+        print(chunk)
+    except Exception as exc:
+        print(f"LLM routing error: {exc}", file=sys.stderr)
+        print(f"Loki heard: {text}")
     return 0
 
+
+# ---------------------------------------------------------------------------
+# Voice CLI subcommands
+# ---------------------------------------------------------------------------
+
+def voice_say(text: str, *, voice: str | None = None) -> int:
+    """Speak *text* out loud using macOS ``say`` (or ``say`` with *voice*).
+
+    Parameters
+    ----------
+    text:
+        The text to speak.
+    voice:
+        Optional macOS voice name (e.g. ``"Samantha"``, ``"Alex"``,
+        ``"Karen"``).  If ``None`` the system default is used.
+    """
+    try:
+        asyncio.run(say(text, voice=voice))
+        return 0
+    except Exception as e:
+        print(f"TTS error: {e}", file=sys.stderr)
+        return 1
+
+
+def voice_listen(timeout: int = 5) -> int:
+    """Listen for speech and print the transcription.
+
+    On macOS this currently falls back to an interactive prompt since
+    real-time microphone transcription requires additional setup
+    (MLX Whisper, portaudio, etc.).  The *timeout* parameter is accepted
+    for API compatibility but is not enforced in stub mode.
+    """
+    try:
+        # In stub mode we just prompt the user; real implementation would
+        # record audio and pass it to a speech‑recognition model.
+        user = input("Loki> ")
+        if user.strip():
+            print(f"Loki heard: {user}")
+        else:
+            print("No input detected.")
+        return 0
+    except (EOFError, KeyboardInterrupt):
+        print("Listening cancelled.")
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# Main CLI dispatch
+# ---------------------------------------------------------------------------
 
 def main() -> None:
     """CLI entrypoint – dispatched by `uv run loki <subcommand>`."""
     if len(sys.argv) < 2:
         print(
-            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|start|stop|status|memory store|memory recall|memory history>",
+            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|"
+            "start|stop|status|memory store|memory recall|memory history|"
+            "voice say TEXT [--voice VISTA]|voice listen>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -287,6 +310,32 @@ def main() -> None:
             sys.exit(memory_history(limit=lim))
         else:
             print(f"Unknown memory subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
+    elif command == "voice":
+        # subcommand: voice say|listen
+        if len(sys.argv) < 3:
+            print("Usage: loki voice <say TEXT|listen>", file=sys.stderr)
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "say":
+            # Extract optional --voice flag
+            txt_args = sys.argv[3:]
+            text = " ".join(txt_args)
+            voice = None
+            # Check for --voice flag
+            if "--voice" in txt_args:
+                vi = txt_args.index("--voice")
+                if vi + 1 < len(txt_args):
+                    voice = txt_args[vi + 1]
+                    text = " ".join(txt_args[:vi])
+                else:
+                    print("Error: --voice requires a voice name argument.", file=sys.stderr)
+                    sys.exit(1)
+            sys.exit(voice_say(text, voice=voice))
+        elif sub == "listen":
+            sys.exit(voice_listen(timeout=5))
+        else:
+            print(f"Unknown voice subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
     else:
         print(f"Unknown command: {command}", file=sys.stderr)

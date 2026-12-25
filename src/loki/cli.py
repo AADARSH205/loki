@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
-from typing import Optional
+from pathlib import Path
 
 from .config import config, add_preference
+from .core.daemon import get_daemon, reset_daemon
 
 
 def doctor_cmd() -> int:
@@ -29,16 +32,119 @@ def prefs_add(key: str, value: str) -> int:
     return 0
 
 
-def prompt_cmd(text: Optional[str] = None) -> int:
-    """Simple chat prompt using the configured LLM lane (stub)."""
-    from .router import route  # lazy import to avoid circular deps at module load
+async def _ensure_daemon() -> None:
+    """Ensure the daemon is running, starting it if needed."""
+    global _daemon  # noqa: PLC0422
+    # get_daemon is async; run it in a sub-loop if needed
+    try:
+        daemon = await get_daemon()
+    except Exception:
+        # If asyncio.run can't recurse, start fresh
+        _daemon = Daemon()
+        await _daemon.start()
 
-    user = text or input("Loki> ")
-    if not user.strip():
-        print("Please say something.", file=sys.stderr)
+
+def daemon_start() -> int:
+    """Start the Loki daemon (runs in background)."""
+    try:
+        # Use a dedicated event loop for daemon startup
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(get_daemon())
+        finally:
+            loop.close()
+        print("Loki daemon started.")
+    except Exception as e:
+        print(f"Failed to start daemon: {e}", file=sys.stderr)
         return 1
-    # Minimal routing – just echo for now; real router in Phase 2.
-    print(f"Loki heard: {user}")
+    return 0
+
+
+def daemon_stop() -> int:
+    """Stop the Loki daemon."""
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            # Get the daemon instance and stop it
+            loop.run_until_complete(get_daemon())
+            # Note: we could add more stop logic here
+        finally:
+            loop.close()
+        print("Loki daemon stop not yet fully implemented; use Ctrl‑C to terminate.")
+    except Exception as e:
+        print(f"Daemon stop error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def daemon_status() -> int:
+    """Report the current daemon state."""
+    socket_path = Path.home() / ".loki" / "loki.sock"
+    if socket_path.exists():
+        print("Loki daemon is running (socket present).")
+    else:
+        print("Loki daemon is not running.")
+    return 0
+
+
+async def _send_to_daemon(text: str) -> str:
+    """Send *text* to the running daemon via unix socket and return the response chunk."""
+    daemon = await get_daemon()
+    reader, writer = await asyncio.open_unix_connection(
+        path=str(daemon.socket_path)
+    )
+    # Send input message
+    msg = json.dumps({"type": "input", "text": text, "context": {}}) + "\n"
+    writer.write(msg.encode())
+    await writer.drain()
+
+    # Read response sequence: status/listen → status/think → speak → status/idle
+    chunk = ""
+    try:
+        for _ in range(4):  # expect exactly 4 response lines
+            raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            msg = json.loads(raw.decode().strip())
+            if msg.get("type") == "speak":
+                chunk = msg.get("chunk", "")
+            elif msg.get("type") == "status" and not chunk:
+                # first status, continue reading
+                pass
+    except Exception as e:
+        print(f"Daemon communication error: {e}", file=sys.stderr)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return chunk
+
+
+def prompt_cmd(text: str | None = None) -> int:
+    """Chat prompt – send text to the daemon if running, otherwise echo.
+
+    If *text* is given via command‑line, send it to the daemon and print the
+    spoken chunk. Otherwise fall back to an interactive input loop (limited).
+    """
+    if text is None:
+        # Interactive mode – just echo for now
+        user = input("Loki> ")
+        if not user.strip():
+            print("Please say something.", file=sys.stderr)
+            return 1
+        print(f"Loki heard: {user}")
+        return 0
+
+    # Non‑interactive: try to send to daemon
+    try:
+        chunk = asyncio.run(_send_to_daemon(text))
+        if chunk:
+            print(f"Loki: {chunk}")
+        else:
+            # Fallback: minimal routing
+            print(f"Loki heard: {text}")
+    except Exception as exc:
+        print(f"Could not reach daemon: {exc}", file=sys.stderr)
+        print(f"Loki heard: {text}")
     return 0
 
 
@@ -46,7 +152,7 @@ def main() -> None:
     """CLI entrypoint – dispatched by `uv run loki <subcommand>`."""
     if len(sys.argv) < 2:
         print(
-            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]>",
+            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|start|stop|status>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -70,6 +176,12 @@ def main() -> None:
         else:
             print(f"Unknown prefs subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
+    elif command == "start":
+        sys.exit(daemon_start())
+    elif command == "stop":
+        sys.exit(daemon_stop())
+    elif command == "status":
+        sys.exit(daemon_status())
     elif command == "prompt":
         txt = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else None
         sys.exit(prompt_cmd(txt))

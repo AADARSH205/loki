@@ -132,6 +132,11 @@ class Lane(BaseModel):
 # Check if local MLX model is available at module load time
 _LOCAL_MLX_AVAILABLE = _mlx_model_available()
 
+# Environment variable: LOCKI_OFFLINE_ONLY=1 forces all routes to private_offline
+# This blocks cloud lanes (Groq, Gemini, NVIDIA, OpenRouter) and routes strictly
+# to local MLX model for zero-friction offline operation on M5.
+_LOCKI_OFFLINE_ONLY = os.environ.get("LOCKI_OFFLINE_ONLY", "0") == "1"
+
 if _LOCAL_MLX_AVAILABLE:
     # private_offline jumps to priority 1 when local MLX is available
     PRIVATE_PRIORITY = 1

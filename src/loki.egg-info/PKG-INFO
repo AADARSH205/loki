@@ -9,3 +9,6 @@ Requires-Dist: rich>=13.0
 Requires-Dist: playwright>=1.0
 Requires-Dist: trafilatura>=0.10
 Requires-Dist: ddgs>=3.6
+Requires-Dist: sounddevice>=0.5.6
+Requires-Dist: numpy>=2.2.6
+Requires-Dist: soundfile>=0.14.0

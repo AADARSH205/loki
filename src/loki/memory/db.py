@@ -54,6 +54,7 @@ class ConversationTurn:
 
 
 class MemoryDB:
+    """Memory database for conversation history and preferences."""
     """SQLite-based conversation memory for Loki.
 
     Stores conversation turns persistently in ``~/.loki/memory.db``.

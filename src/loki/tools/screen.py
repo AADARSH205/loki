@@ -9,8 +9,13 @@ Provides:
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import uuid
 from pathlib import Path
+from typing import Optional
 
 from ..core.guardrails import ToolResult, cap_output
 
@@ -27,9 +32,6 @@ def ui_inspect() -> ToolResult:
     ToolResult
         ok=True with JSON output list of elements, or ok=False on error.
     """
-    import subprocess
-    import json
-
     binary = Path(__file__).parent.parent.parent / "bin" / "loki-ax"
     if not binary.exists():
         return ToolResult(
@@ -244,7 +246,24 @@ def ui_type(text: str) -> ToolResult:
 # ui_vision_locate - Gemini Vision fallback for element location
 # ============================================================================
 
-def ui_vision_locate(prompt: str, image_path: str) -> ToolResult:
+SENSITIVE_KEYWORDS = {
+    "Passwords",
+    "Keychain",
+    ".env",
+    "1Password",
+    "Bitwarden",
+    "Bank",
+    "Privacy & Security",
+}
+
+
+def _is_sensitive_window(window_title: str) -> bool:
+    """Check if a window title contains sensitive keywords."""
+    title_lower = window_title.lower()
+    return any(kw.lower() in title_lower for kw in SENSITIVE_KEYWORDS)
+
+
+def ui_vision_locate(prompt: str, image_path: str | None = None) -> ToolResult:
     """Use Gemini Vision to locate UI elements in a screenshot.
 
     This is the Layer 3 fallback when Layer 2 (ui_inspect/ui_click) tools
@@ -252,55 +271,139 @@ def ui_vision_locate(prompt: str, image_path: str) -> ToolResult:
 
     Parameters
     ----------
-    prompt : str
-        Description of what element to locate/ interact with
-    image_path : str
-        Path to the screenshot image file
+    goal : str
+        Description of what element to locate/interact with
+    image_path : str, optional
+        Path to the screenshot image file. If None, captures screen first.
 
     Returns
     -------
     ToolResult
         ok=True with vision results, or ok=False on error.
     """
-    image_file = Path(image_path)
-    if not image_file.exists():
-        return ToolResult(
-            ok=False,
-            output="",
-            error_type="file_not_found",
-            fix_hint=f"Image file not found: {image_path}",
-        )
+    # ── If image_path is None, capture screen first ─────────────────────
+    if image_path is None:
+        try:
+            # Check for sensitive windows first using AX inspection
+            binary = Path(__file__).parent.parent.parent / "bin" / "loki-ax"
+            if binary.exists():
+                result = subprocess.run(
+                    [str(binary), "tree"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if result.returncode == 0:
+                    try:
+                        tree_data = json.loads(result.stdout)
+                        # Check window titles for sensitive keywords
+                        for element in tree_data if isinstance(tree_data, list) else []:
+                            if isinstance(element, dict) and "title" in element:
+                                if _is_sensitive_window(element["title"]):
+                                    return ToolResult(
+                                        ok=False,
+                                        output="",
+                                        error_type="privacy_blocked",
+                                        fix_hint=f"Sensitive window detected: {element['title']}. Operation blocked for privacy.",
+                                    )
+                    except (json.JSONDecodeError, KeyError):
+                        pass
+        except Exception:
+            pass
 
-    # Check if Gemini is available by trying to import
-    try:
-        # Try to use the router's complete_vision method
-        from src.loki.core.router import complete_vision
+        # Capture screen using screencapture
+        tmp_dir = Path.home() / ".loki" / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        screenshot_path = tmp_dir / f"screen_{uuid.uuid4().hex[:8]}.png"
 
-        # Use the router's vision capability
-        result = complete_vision(prompt, str(image_file))
+        try:
+            subprocess.run(
+                ["screencapture", "-x", str(screenshot_path)],
+                check=True,
+                timeout=5,
+            )
 
-        if result and "ok" in result and result["ok"]:
-            return ToolResult(ok=True, output=json.dumps(result))
-        else:
+            # Call complete_vision with the captured image
+            from ..core.router import complete_vision
+
+            result = complete_vision(goal, str(screenshot_path))
+
+            # Delete temp PNG in finally-style
+            try:
+                screenshot_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+            if result and result.get("ok"):
+                return ToolResult(ok=True, output=json.dumps(result))
+            else:
+                return ToolResult(
+                    ok=False,
+                    output="",
+                    error_type="vision_failed",
+                    fix_hint=result.get("error", "Gemini Vision failed to locate elements") if result else "Gemini Vision failed",
+                )
+        except Exception as e:
+            # Clean up temp file on error
+            try:
+                screenshot_path.unlink(missing_ok=True)
+            except Exception:
+                pass
             return ToolResult(
                 ok=False,
                 output="",
-                error_type="vision_failed",
-                fix_hint=result.get("error", "Gemini Vision failed to locate elements") if result else "Gemini Vision failed",
+                error_type="execution_error",
+                fix_hint=f"ui_vision_locate error during screen capture: {e}",
             )
 
-    except ImportError:
-        # Gemini not available - return a structured result indicating limitation
-        return ToolResult(
-            ok=False,
-            output="",
-            error_type="vision_unavailable",
-            fix_hint="Gemini Vision is not available. Install required dependencies or use ui_inspect/ui_click instead.",
-        )
-    except Exception as e:
-        return ToolResult(
-            ok=False,
-            output="",
-            error_type="execution_error",
-            fix_hint=f"ui_vision_locate unexpected error: {e}",
-        )
+    # ── If image_path provided, check sensitive windows and use vision ────
+    else:
+        image_file = Path(image_path)
+        if not image_file.exists():
+            return ToolResult(
+                ok=False,
+                output="",
+                error_type="file_not_found",
+                fix_hint=f"Image file not found: {image_path}",
+            )
+
+        # Check for sensitive window keywords in the goal
+        goal_lower = goal.lower()
+        for kw in SENSITIVE_KEYWORDS:
+            if kw.lower() in goal_lower:
+                return ToolResult(
+                    ok=False,
+                    output="",
+                    error_type="privacy_blocked",
+                    fix_hint=f"Sensitive keyword detected in goal: '{kw}'. Operation blocked for privacy.",
+                )
+
+        # Use router's complete_vision
+        try:
+            from ..core.router import complete_vision
+
+            result = complete_vision(goal, str(image_file))
+
+            if result and result.get("ok"):
+                return ToolResult(ok=True, output=json.dumps(result))
+            else:
+                return ToolResult(
+                    ok=False,
+                    output="",
+                    error_type="vision_failed",
+                    fix_hint=result.get("error", "Gemini Vision failed to locate elements") if result else "Gemini Vision failed",
+                )
+        except ImportError:
+            return ToolResult(
+                ok=False,
+                output="",
+                error_type="vision_unavailable",
+                fix_hint="Gemini Vision is not available. Install required dependencies or use ui_inspect/ui_click instead.",
+            )
+        except Exception as e:
+            return ToolResult(
+                ok=False,
+                output="",
+                error_type="execution_error",
+                fix_hint=f"ui_vision_locate unexpected error: {e}",
+            )

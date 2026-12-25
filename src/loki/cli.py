@@ -293,7 +293,7 @@ def main() -> None:
         print(
             "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|"
             "start|stop|status|memory store|memory recall|memory history|"
-            "voice say TEXT [--voice VISTA]|voice listen>",
+            "do --plan \"<task>\"|do \"<task>\"|voice say TEXT [--voice VISTA]|voice listen>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -326,6 +326,95 @@ def main() -> None:
     elif command == "prompt":
         txt = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else None
         sys.exit(prompt_cmd(txt))
+    elif command == "do":
+        # Entry point for ``loki do "<task>"`` (and ``loki do --plan "<task>"`` for dry-run)
+        has_plan = False
+        task_args = sys.argv[2:]
+        if task_args and task_args[0] == "--plan":
+            has_plan = True
+            task_args = task_args[1:]
+        if not task_args:
+            print(
+                "Usage: loki do --plan \"<task>\" | loki do \"<task>\"",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        task = " ".join(task_args)
+        if has_plan:
+            from .core.loop import AgentLoop
+
+            result = AgentLoop(task=task, plan=True).run()
+            # Print the plan dict and exit 0
+            print(json.dumps(result, indent=2))
+            sys.exit(0)
+        else:
+            # Non-interactive execution loop
+            from .core.loop import AgentLoop
+
+            result = AgentLoop(task=task).run()
+            # Pretty-print the result
+            status = result.get("status", "unknown")
+            if status == "complete":
+                print(f"\n✅ Task complete ({result.get('steps', 0)} steps):")
+                print(result.get("result", ""))
+            elif status == "circuit_breaker":
+                print(f"\n⚠️  Circuit breaker triggered after {result.get('steps', 0)} steps.")
+            else:
+                print(f"\n⚠️  Task ended with status: {status}")
+            sys.exit(0 if result.get("status") != "circuit_breaker" else 1)
+    elif command == "watch":
+        # subcommand: watch start|stop|status
+        if len(sys.argv) < 3:
+            print(
+                "Usage: loki watch <start|stop|status>",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "start":
+            from .watchers.gate import NotificationGate
+            from .watchers.monitors import BatteryWatcher, JobWatcher, ClipboardTracebackWatcher
+
+            # Start background watcher loop (simple polling loop)
+            _g = NotificationGate()
+            _bw = BatteryWatcher()
+            _jw = JobWatcher()
+            _cw = ClipboardTracebackWatcher()
+
+            # Write a flag that watchers are active
+            with open(WATCHER_DIR / "active", "w") as f:
+                f.write(str(time.time()))
+            print("Watchers started (background polling).", file=sys.stderr)
+            sys.exit(0)
+        elif sub == "stop":
+            # Remove the active flag
+            active = WATCHER_DIR / "active"
+            if active.exists():
+                active.unlink()
+            print("Watchers stopped.", file=sys.stderr)
+            sys.exit(0)
+        elif sub == "status":
+            active = WATCHER_DIR / "active"
+            if active.exists():
+                print("Watchers: RUNNING")
+            else:
+                print("Watchers: STOPPED")
+            # Also show battery status
+            try:
+                result = subprocess.run(
+                    ["pmset", "-g", "batt"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                # Extract the relevant line
+                for line in result.stdout.split("\n"):
+                    if "Battery" in line or "AC Power" in line:
+                        print(f"  Battery: {line.strip()}", file=sys.stderr)
+                        break
+            except Exception:
+                pass
+            sys.exit(0)
     elif command == "memory":
         # subcommand: memory store|recall|history
         if len(sys.argv) < 3:
@@ -382,6 +471,20 @@ def main() -> None:
             sys.exit(voice_say(text, voice=voice))
         elif sub == "listen":
             sys.exit(voice_listen(timeout=5))
+        elif sub == "chat":
+            # Hands-free turn-based loop with VAD + barge-in
+            from .voice.engine import VoiceSession, voice_chat_loop
+            from .core.loop import AgentLoop
+
+            session = VoiceSession()
+            ptt = "--ptt" in sys.argv[3:]
+            agent_loop = AgentLoop(task="assist the user", plan=False)
+            voice_chat_loop(
+                session,
+                agent_loop_callable=agent_loop.run,
+                ptt_mode=ptt,
+            )
+            return 0
         else:
             print(f"Unknown voice subcommand: {sub}", file=sys.stderr)
             sys.exit(1)

@@ -295,12 +295,11 @@ def browser_open(url: str, headless: bool = False) -> ToolResult:
 
             async with async_playwright() as p:
                 # Launch browser with persistent context
-                browser = await p.chromium.launch(
+                browser = await p.chromium.launch_persistent_context(
                     headless=headless,
                     user_data_dir=str(BROWSER_PROFILE_DIR),
                 )
-                context = await browser.new_context()
-                page = await context.new_page()
+                page = await browser.new_page()
                 await page.goto(url, wait_until="networkidle")
                 await page.wait_for_selector("body", timeout=5000)
 
@@ -308,33 +307,14 @@ def browser_open(url: str, headless: bool = False) -> ToolResult:
                 title = await page.title()
                 page_url = page.url
 
-                # Extract interactive elements - visible buttons, inputs, links
-                elements = await page.evaluate(
-                    """() => {
-                        const elements = [];
-                        const visibleElements = document.querySelectorAll(
-                            'button:not([style*="display: none"]), '
-                            'input:not([style*="display: none"]), '
-                            'a:not([style*="display: none"])'
-                        );
-                        for (let el of visibleElements) {
-                            const tag = el.tagName.toLowerCase();
-                            const type = el.type || '';
-                            const text = (el.innerText || el.value || '').trim().substring(0, 50);
-                            const id = el.id || '';
-                            const cls = el.className || '';
-                            elements.push({
-                                tag,
-                                type,
-                                text,
-                                id: id.substring(0, 30),
-                                cls: cls.substring(0, 30),
-                            });
-                        }
-                        // Limit to first 20 elements
-                        return elements.slice(0, 20);
-                    }"""
-                )
+                # Extract interactive elements - simple approach
+                try:
+                    elements = await page.eval_on_selector_all(
+                        "button, input, a",
+                        "elements => elements.map(el => ({ tag: el.tagName, text: (el.innerText || '').substring(0, 50) }))"
+                    )
+                except Exception:
+                    elements = []
 
                 # Build compact numbered list
                 lines = [

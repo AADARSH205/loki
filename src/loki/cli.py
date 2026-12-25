@@ -9,6 +9,7 @@ from .config import config, add_preference
 from .core.daemon import get_daemon, reset_daemon
 from .core.router import route
 from .voice import say, listen
+from .wake import detect, WakeWordDetector
 
 
 def doctor_cmd() -> int:
@@ -236,6 +237,53 @@ def voice_listen(timeout: int = 5) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Wake word / always-listening subcommands
+# ---------------------------------------------------------------------------
+
+_wake_detector: WakeWordDetector | None = None
+_listening: bool = False
+
+
+def wake_start() -> int:
+    """Start always‑listening wake word detector for "Loki".
+
+    In CLI mode this does a single input check: if the user types
+    "Loki" (case-insensitive), the callback fires and we print a message.
+    For continuous background listening the daemon would handle this.
+    """
+    global _wake_detector, _listening
+
+    def _on_wake():
+        global _listening  # noqa: PLC0422
+        _listening = True
+        print("🔔 Wake word detected! Listening for your command...")
+
+    _wake_detector = WakeWordDetector(on_wake=_on_wake)
+    # In CLI: read one line and check for wake word
+    try:
+        user = input().strip()
+        if _wake_detector.check(user):
+            print("Wake word active - ready for commands.")
+        else:
+            print(f"No wake word detected. You typed: '{user}'")
+    except (EOFError, KeyboardInterrupt):
+        print("\nWake detection cancelled.")
+    return 0
+
+
+def wake_stop() -> int:
+    """Stop the wake word detector."""
+    global _wake_detector
+    if _wake_detector:
+        asyncio.ensure_future(_wake_detector.stop())
+        _wake_detector = None
+        print("Wake word detection stopped.")
+    else:
+        print("Wake word detector was not running.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Main CLI dispatch
 # ---------------------------------------------------------------------------
 
@@ -336,6 +384,19 @@ def main() -> None:
             sys.exit(voice_listen(timeout=5))
         else:
             print(f"Unknown voice subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
+    elif command == "wake":
+        # subcommand: wake start|stop
+        if len(sys.argv) < 3:
+            print("Usage: loki wake <start|stop>", file=sys.stderr)
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "start":
+            sys.exit(wake_start())
+        elif sub == "stop":
+            sys.exit(wake_stop())
+        else:
+            print(f"Unknown wake subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
     else:
         print(f"Unknown command: {command}", file=sys.stderr)

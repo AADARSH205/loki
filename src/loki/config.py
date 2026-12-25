@@ -106,7 +106,8 @@ def add_preference(key: str, value: str) -> None:
         existing = pref_file.read_text()
     # Simple overwrite: append if not present
     if key not in existing:
-        pref_file.append_text(line)
+        with open(pref_file, "a") as f:
+            f.write(line)
 
     # Also write a timestamped rule in the learning dir
     rule_file = Path.home() / "loki_learning" / f"pref_{key.replace(' ', '_')}_{__import__('datetime').datetime.now().strftime('%Y%m%d_%H%M%S')}.md"

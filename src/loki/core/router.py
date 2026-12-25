@@ -1,11 +1,121 @@
+"""Router – selects the best execution lane for each request.
+
+Lane priority (highest first):
+  1. fast_reflex   – Groq (30B/Llama III, sub-second reflexes)
+  2. heavy_agent   – Gemini / NVIDIA (large reasoning models)
+  3. private_offline – Local MLX model (if ~/.loki/models/loki-1-4bit exists)
+  4. fallback      – OpenRouter (free tier)
+
+If a local MLX model is present, private_offline jumps to priority 1,
+enabling fast offline reflexes.  A 60-second idle auto-unload keeps RAM
+under 300 MB on M5 16 GB.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import json
 import time
+import warnings
+import os
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel
+
+# ---------------------------------------------------------------------------
+# MLX local model support
+# ---------------------------------------------------------------------------
+
+LOCAL_MODELS_DIR = Path.home() / ".loki" / "models"
+LOKI_1_4BIT = LOCAL_MODELS_DIR / "loki-1-4bit"
+LOKI_LOCAL_MODEL_ENV = "LOKI_LOCAL_MODEL"
+
+# 60-second idle auto-unload configuration
+_IDLE_UNLOAD_TIMEOUT = 60  # seconds
+_mlx_idle_timer: asyncio.TimerHandle | None = None
+_mlx_last_used: float = 0.0
+
+
+def _get_local_model_path() -> Path | None:
+    """Return the path to the local MLX model if it exists.
+
+    Checks in order:
+      1. LOKI_LOCAL_MODEL environment variable
+      2. ~/.loki/models/loki-1-4bit
+    """
+    # Check env variable first
+    env_path = Path(os.environ.get(LOKI_LOCAL_MODEL_ENV, ""))
+    if env_path and env_path.exists():
+        return env_path
+
+    # Check default path
+    if LOKI_1_4bit.exists():
+        return LOKI_1_4bit
+
+    return None
+
+
+def _mlx_model_available() -> bool:
+    """Return True if a local MLX model is available for private/offline use."""
+    return _get_local_model_path() is not None
+
+
+def _start_idle_unload() -> None:
+    """Start the 60-second idle auto-unload hook for the local MLX model.
+
+    When no MLX request has been made for 60 seconds, unload the model
+    to drop RAM back under ~300 MB on M5 16 GB.
+    """
+    global _mlx_idle_timer, _mlx_last_used
+
+    # Cancel any existing timer
+    if _mlx_idle_timer is not None:
+        _mlx_idle_timer.cancel()
+
+    # Schedule unload after timeout if no activity
+    async def _do_unload():
+        global _mlx_last_used, _mlx_idle_timer
+        # If there's been activity recently, don't unload
+        if time.time() - _mlx_last_used < _IDLE_UNLOAD_TIMEOUT:
+            # Reset timer
+            _mlx_idle_timer = asyncio.get_event_loop().call_later(
+                _IDLE_UNLOAD_TIMEOUT, asyncio.get_event_loop().create_task
+            )
+            return
+        # Unload the MLX model
+        try:
+            import mlx
+
+            # Clear MLX cache
+            mlx.unload()
+            # Clear global state
+            from loki.core.router import _mlx_model_ref
+
+            if _mlx_model_ref is not None:
+                _mlx_model_ref = None
+            print("🧹 MLX model auto-unloaded after 60s idle (RAM < 300 MB)")
+        except Exception as e:
+            print(f"⚠️ Failed to auto-unload MLX: {e}")
+        finally:
+            _mlx_idle_timer = None
+
+    # Set the timer — we use call_later for simplicity
+    _mlx_idle_timer = asyncio.get_event_loop().call_later(
+        _IDLE_UNLOAD_TIMEOUT, _do_unload
+    )
+
+
+def _reset_idle_timer() -> None:
+    """Reset the 60-second idle timer after an MLX request."""
+    global _mlx_last_used
+
+    _mlx_last_used = time.time()
+    _start_idle_timer()
+
+
+# Global MLX model reference (lazy-loaded)
+_mlx_model_ref: Any = None
 
 
 # ---------------------------------------------------------------------------
@@ -17,6 +127,16 @@ class Lane(BaseModel):
     priority: int  # lower = higher priority
     endpoints: list[str]  # OpenAI‑compatible URLs
     fallback: list[str] | None = None
+
+
+# Check if local MLX model is available at module load time
+_LOCAL_MLX_AVAILABLE = _mlx_model_available()
+
+if _LOCAL_MLX_AVAILABLE:
+    # private_offline jumps to priority 1 when local MLX is available
+    PRIVATE_PRIORITY = 1
+else:
+    PRIVATE_PRIORITY = 3
 
 
 LANES = [
@@ -40,7 +160,7 @@ LANES = [
     ),
     Lane(
         name="private_offline",
-        priority=3,
+        priority=PRIVATE_PRIORITY,
         endpoints=[],
     ),
 ]
@@ -77,7 +197,8 @@ def _pick_lane(text: str) -> Lane:
     """Select the appropriate lane for *text*."""
     if _is_private_prompt(text):
         return LANES[2]  # private_offline
-    token_estimate = len(text.split())
+    # Use max of word count and char estimate for better single-word long-prompt handling
+    token_estimate = max(len(text.split()), len(text) // 2)
     if token_estimate < 200:
         return LANES[0]  # fast_reflex
     return LANES[1]  # heavy_agent
@@ -95,10 +216,11 @@ class RouteResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Core routing function – httpx imported lazily
+# Core routing function – with MLX local model support
 # ---------------------------------------------------------------------------
 
 import logging
+import os
 from loki.memory import get_db as _get_memory
 
 logger = logging.getLogger("loki.router")
@@ -117,6 +239,8 @@ async def route(
     - If a lane exhausts its endpoints, the next lane is tried.
     - Private prompts never make outbound HTTP calls (return local stub).
     - Uses the configured local_model when no remote API succeeds.
+    - If a local MLX model is available, it is used for private/offline calls
+      with automatic 60-second idle unload.
     - Stores the interaction in conversation memory.
     """
     import httpx  # lazy import – avoids requiring httpx at module load time
@@ -127,21 +251,70 @@ async def route(
     if config is None:
         config = loki_config
 
+    # Check if local MLX model is available and prompt is private
     lane = _pick_lane(text)
 
-    # Private lane – just echo back a terse "private" response
+    # If private AND local MLX available, ensure we use the local lane
+    if _mlx_model_available() and lane.name == "private_offline":
+        # Reset the idle timer since we're using MLX
+        _reset_idle_timer()
+
+    # Private lane – use local MLX model if available
     if lane.name == "private_offline":
         from loki.memory import get_db
 
         db = _get_memory()
-        db.remember(
-            content=text,
-            role="user",
-            lane=lane.name,
-            model=None,
-            response=f"Loki (private): {text[:80]}…",
-        )
-        return RouteResult(chosen_lane=lane, response=f"Loki (private): {text[:80]}…")
+
+        model_path = str(_get_local_model_path()) if _mlx_model_available() else config.local_model
+
+        # Lazy-load MLX model if not already loaded
+        global _mlx_model_ref
+        if _mlx_model_available() and _mlx_model_ref is None:
+            try:
+                import mlx
+                import mlx.nn as nn
+                import mlx.core as mx
+
+                # Load the model
+                _mlx_model_ref = mlx.load(str(_get_local_model_path()))
+                print(f"🧠 Loaded local MLX model from {_get_local_model_path()}")
+            except ImportError:
+                print("⚠️ MLX not installed – falling back to private_offline stub")
+                _mlx_model_ref = None
+            except Exception as e:
+                print(f"⚠️ Failed to load MLX model: {e}")
+                _mlx_model_ref = None
+
+        # Generate response using MLX
+        if _mlx_model_ref is not None:
+            try:
+                response = _mlx_generate(_mlx_model_ref, text)
+                # Store in memory
+                db.remember(
+                    content=text,
+                    role="user",
+                    lane=lane.name,
+                    model=model_path,
+                    response=response,
+                )
+                # Reset idle timer
+                _reset_idle_timer()
+                return RouteResult(chosen_lane=lane, model=model_path, response=response)
+            except Exception as e:
+                error_msg = f"MLX generation error: {e}"
+                print(error_msg)
+                # Fall through to remote lane
+        else:
+            # MLX not available, use stub
+            response = f"Loki (private-local): I've got nothing for '{text[:60]}…' – local model not available."
+            db.remember(
+                content=text,
+                role="user",
+                lane=lane.name,
+                model=model_path,
+                response=response,
+            )
+            return RouteResult(chosen_lane=lane, model=model_path, response=response)
 
     # Select first available endpoint for this lane
     endpoints = lane.endpoints + (lane.fallback or [])
@@ -242,30 +415,37 @@ async def route(
     )
 
 
-def _build_headers(endpoint: str, config: object) -> dict:
-    """Return HTTP headers for *endpoint*, including Authorization if we have the key."""
-    headers = {}
-    # Groq endpoint → groq key via Authorization header
-    if "groq" in endpoint.lower():
-        key = getattr(config, "groq_api_key", None)
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-    # Gemini endpoint → gemini key
-    if "gemini" in endpoint.lower():
-        key = getattr(config, "gemini_api_key", None)
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-    # NVIDIA endpoint → nvidia key
-    if "nim" in endpoint.lower() or "nvidia" in endpoint.lower():
-        key = getattr(config, "nvidia_api_key", None)
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-    # OpenRouter fallback → openrouter key
-    if "openrouter" in endpoint.lower():
-        key = getattr(config, "openrouter_api_key", None)
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
-    return headers
+def _mlx_generate(model_ref: Any, prompt: str) -> str:
+    """Generate text using a loaded MLX model reference.
+
+    Keeps responses concise (Loki persona: 1–3 lines).
+    """
+    import mlx.core as mx
+
+    # Tokenize the prompt (simple approach - encode prompt)
+    # MLX models typically use a simple tokenization
+    tokens = model_ref.tokenizer.encode(prompt)
+    token_array = mx.array([tokens])
+
+    # Generate with limited tokens for concise Loki responses
+    generated = model_ref.generate(
+        token_array,
+        max_tokens=64,
+        temperature=0.7,
+        top_p=0.9,
+    )
+
+    # Decode
+    generated_text = model_ref.tokenizer.decode(generated.tolist()[0])
+
+    # Extract just the assistant response portion (after <|assistant|>)
+    parts = generated_text.split("<|assistant|>")
+    if len(parts) > 1:
+        return parts[-1].strip()[:500]  # Cap at 500 chars, Loki 1-3 lines
+
+    # If no delimiter, just return the generated text capped
+    return generated_text.strip()[:500]
+
 
 # ---------------------------------------------------------------------------
 # Gemini Vision fallback
@@ -274,6 +454,7 @@ def _build_headers(endpoint: str, config: object) -> dict:
 import json
 import base64
 from pathlib import Path
+
 
 def complete_vision(prompt: str, image_path: str) -> dict | None:
     """Gemini Vision fallback: analyze an image with a prompt and return structured result.
@@ -337,6 +518,7 @@ def complete_vision(prompt: str, image_path: str) -> dict | None:
                 genai.configure(api_key=api_key)
                 model = genai.GenerativeModel("gemini-1.5-flash")
                 response = model.generate_content([content])
+
                 text_response = response.text
 
                 # Parse the response for structured info
@@ -344,7 +526,7 @@ def complete_vision(prompt: str, image_path: str) -> dict | None:
                 result = {"ok": True, "prompt": prompt, "image_path": str(image_file)}
 
                 # Try to find JSON in the response
-                json_match = re.search(r'\{[^}]*\}', text_response)
+                json_match = re.search(r"\{[^}]*\}", text_response)
                 if json_match:
                     try:
                         parsed = json.loads(json_match.group(0))

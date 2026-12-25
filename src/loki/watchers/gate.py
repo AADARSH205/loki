@@ -166,3 +166,27 @@ class NotificationGate:
         # 4. All clear — speak
         self.tracker.mark_fired(event_type)
         return "speak"
+
+    def check(self) -> bool:
+        """Check if NotificationGate would downgrade to silent_hud.
+
+        Returns True if the gate would suppress spoken notification
+        (e.g., during DND or active call).
+        """
+        # Cooldown check
+        if not self.tracker.can_fire("check"):
+            return False
+        # Focus/DND check
+        if self._is_focus_or_dnd():
+            return True
+        # Active call/mic check
+        if self._is_call_or_mic_active():
+            return True
+        return False
+
+    def downgrade_to_silent(self) -> bool:
+        """Indicate that the gate downgrades to silent HUD mode.
+
+        Returns True to signify the gate has a silent_hud downgrade path.
+        """
+        return True

@@ -536,10 +536,113 @@ def main() -> None:
         else:
             print(f"Unknown hud subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
+    elif command == "dataset":
+        # subcommand: dataset stats|export [--include-seed]
+        if len(sys.argv) < 3:
+            print("Usage: loki dataset stats | loki dataset export [--include-seed]", file=sys.stderr)
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "stats":
+            _dataset_stats()
+        elif sub == "export":
+            include_seed = "--include-seed" in sys.argv
+            _dataset_export(include_seed=include_seed)
+        else:
+            print(f"Unknown dataset subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
+    elif command == "eval":
+        _eval_cmd()
     else:
         print(f"Unknown command: {command}", file=sys.stderr)
         sys.exit(1)
 
 
-if __name__ == "__main__":
-    main()
+# ---------------------------------------------------------------------------
+# Dataset CLI helpers
+# ---------------------------------------------------------------------------
+
+
+def _dataset_stats() -> int:
+    """Show collected clean traces vs. recommended 300-trace target."""
+    from loki.training.harvester import RAW_PATH, seed_examples
+
+    # Count existing raw entries
+    if RAW_PATH.exists():
+        with open(RAW_PATH, "r", encoding="utf-8") as f:
+            lines = [l.strip() for l in f if l.strip()]
+        count = len(lines)
+    else:
+        count = 0
+
+    # Also check train/val if they exist
+    from pathlib import Path
+    data_dir = Path.home() / ".loki" / "dataset"
+    train_path = data_dir / "train.jsonl"
+    val_path = data_dir / "val.jsonl"
+
+    train_count = 0
+    val_count = 0
+    if train_path.exists():
+        with open(train_path, "r", encoding="utf-8") as f:
+            train_lines = [l.strip() for l in f if l.strip()]
+        train_count = len(train_lines)
+    if val_path.exists():
+        with open(val_path, "r", encoding="utf-8") as f:
+            val_lines = [l.strip() for l in f if l.strip()]
+        val_count = len(val_lines)
+
+    print(f"📊 Dataset Statistics:")
+    print(f"   Raw traces: {count}")
+    print(f"   Train entries: {train_count}")
+    print(f"   Val entries: {val_count}")
+    print(f"   Target: 300 traces")
+    print(f"   Gap: {max(0, 300 - count)} traces needed")
+    print(f"   Status: {'✅ Target met' if count >= 300 else '⚠️  Below target'}")
+
+    return 0
+
+
+def _dataset_export(include_seed: bool = False) -> int:
+    """Scrub and write train.jsonl & val.jsonl.
+
+    If --include-seed is given, seed examples are included in the export.
+    """
+    from loki.training.harvester import export_dataset, RAW_PATH, seed_examples
+
+    # Ensure raw data exists; if not, create seed baseline
+    if not RAW_PATH.exists():
+        if include_seed:
+            examples = seed_examples()
+            for ex in examples:
+                log_agent_run(ex["task"], ok=True, errors=[])
+            for ex in examples:
+                turn_messages = []
+                for msg in ex["messages"]:
+                    if msg["role"] == "system":
+                        turn_messages.append(f"<|system|>\n{msg['content']}")
+                    elif msg["role"] == "user":
+                        turn_messages.append(f"<|user|>\n{msg['content']}")
+                    elif msg["role"] == "assistant":
+                        turn_messages.append(f"<|assistant|>\n{msg['content']}")
+                raw_entry = {
+                    "messages": turn_messages,
+                    "timestamp": __import__("time").time(),
+                }
+                with open(RAW_PATH, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(raw_entry, ensure_ascii=False) + "\n")
+            print(f"📝 No raw.jsonl found — wrote {len(examples)} seed examples as baseline.")
+        else:
+            print("📝 No raw.jsonl found — add --include-seed to generate baseline,")
+            print("   or populate raw.jsonl manually.")
+            return 1
+
+    # Export dataset (reads raw.jsonl, scrubs, formats ChatML, splits 90/10)
+    result = export_dataset()
+    return 0
+
+
+def _eval_cmd() -> int:
+    """Run all 15 golden evals and print a clean rich scorecard."""
+    from loki.evals.suite import main as eval_main
+
+    sys.exit(eval_main())

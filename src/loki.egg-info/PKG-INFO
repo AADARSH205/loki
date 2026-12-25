@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: loki
+Version: 0.1.0
+Summary: Project Loki – macOS-native voice assistant
+Requires-Python: >=3.10
+Requires-Dist: httpx>=0.24
+Requires-Dist: pydantic>=2.5
+Requires-Dist: rich>=13.0
+Requires-Dist: playwright>=1.0
+Requires-Dist: trafilatura>=0.10
+Requires-Dist: ddgs>=3.6

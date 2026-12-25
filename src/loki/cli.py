@@ -501,6 +501,41 @@ def main() -> None:
         else:
             print(f"Unknown wake subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
+    elif command == "hud":
+        # subcommand: hud status|emit <state> "<label>"
+        if len(sys.argv) < 3:
+            print("Usage: loki hud <status|emit STATE \"label\">", file=sys.stderr)
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "status":
+            # Show current HUD status from the bus
+            from .core.hud_bus import get_hud_bus
+            bus = get_hud_bus()
+            sock_path = str(Path.home() / ".loki" / "hud.sock")
+            if Path(sock_path).exists():
+                print("HUD socket is running.")
+            else:
+                print("HUD socket is not running (no HUD client connected).")
+            sys.exit(0)
+        elif sub == "emit":
+            if len(sys.argv) < 5:
+                print("Usage: loki hud emit <state> \"label\"", file=sys.stderr)
+                sys.exit(1)
+            state_str = sys.argv[3]
+            label = sys.argv[4]
+            # Validate state
+            valid_states = ["idle", "listening", "thinking", "acting", "speaking", "alert"]
+            if state_str not in valid_states:
+                print(f"Invalid state: {state_str}. Must be one of: {valid_states}", file=sys.stderr)
+                sys.exit(1)
+            # Emit via the HUD bus
+            from .core.hud_bus import emit_status
+            emit_status(state_str, label)
+            print(f"HUD emit: state={state_str}, label=\"{label}\"")
+            sys.exit(0)
+        else:
+            print(f"Unknown hud subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
     else:
         print(f"Unknown command: {command}", file=sys.stderr)
         sys.exit(1)

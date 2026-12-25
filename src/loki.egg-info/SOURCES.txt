@@ -9,4 +9,7 @@ src/loki.egg-info/dependency_links.txt
 src/loki.egg-info/entry_points.txt
 src/loki.egg-info/requires.txt
 src/loki.egg-info/top_level.txt
+src/loki/core/__init__.py
+src/loki/core/router.py
 tests/test_basic.py
+tests/test_router.py

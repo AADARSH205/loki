@@ -35,11 +35,9 @@ def prefs_add(key: str, value: str) -> int:
 async def _ensure_daemon() -> None:
     """Ensure the daemon is running, starting it if needed."""
     global _daemon  # noqa: PLC0422
-    # get_daemon is async; run it in a sub-loop if needed
     try:
         daemon = await get_daemon()
     except Exception:
-        # If asyncio.run can't recurse, start fresh
         _daemon = Daemon()
         await _daemon.start()
 
@@ -47,7 +45,6 @@ async def _ensure_daemon() -> None:
 def daemon_start() -> int:
     """Start the Loki daemon (runs in background)."""
     try:
-        # Use a dedicated event loop for daemon startup
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
@@ -67,9 +64,7 @@ def daemon_stop() -> int:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            # Get the daemon instance and stop it
             loop.run_until_complete(get_daemon())
-            # Note: we could add more stop logic here
         finally:
             loop.close()
         print("Loki daemon stop not yet fully implemented; use Ctrl‑C to terminate.")
@@ -119,11 +114,25 @@ async def _send_to_daemon(text: str) -> str:
     return chunk
 
 
-def prompt_cmd(text: str | None = None) -> int:
-    """Chat prompt – send text to the daemon if running, otherwise echo.
+async def _route_through_llm(text: str) -> str:
+    """Route *text* through the LLM router and return the model's response."""
+    from loki.core.router import route
 
-    If *text* is given via command‑line, send it to the daemon and print the
-    spoken chunk. Otherwise fall back to an interactive input loop (limited).
+    result = await route(text, config=config)
+
+    if result.error:
+        return f"Loki (error): {result.error}"
+    if result.response:
+        return f"Loki: {result.response}"
+    return f"Loki (fallback): I heard '{text}' but got no response."
+
+
+def prompt_cmd(text: str | None = None) -> int:
+    """Chat prompt – route text through the LLM router and print the response.
+
+    If *text* is given via command‑line, send it to the LLM router and print
+    the model's response. Otherwise fall back to an interactive input loop
+    (limited).
     """
     if text is None:
         # Interactive mode – just echo for now
@@ -134,16 +143,12 @@ def prompt_cmd(text: str | None = None) -> int:
         print(f"Loki heard: {user}")
         return 0
 
-    # Non‑interactive: try to send to daemon
+    # Non‑interactive: use LLM router (daemon integration coming later)
     try:
-        chunk = asyncio.run(_send_to_daemon(text))
-        if chunk:
-            print(f"Loki: {chunk}")
-        else:
-            # Fallback: minimal routing
-            print(f"Loki heard: {text}")
+        chunk = asyncio.run(_route_through_llm(text))
+        print(chunk)
     except Exception as exc:
-        print(f"Could not reach daemon: {exc}", file=sys.stderr)
+        print(f"LLM routing error: {exc}", file=sys.stderr)
         print(f"Loki heard: {text}")
     return 0
 

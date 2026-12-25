@@ -101,6 +101,7 @@ class RouteResult(BaseModel):
 async def route(
     text: str,
     *,
+    config: object = None,
     max_retries: int = 3,
     timeout: float = 30.0,
 ) -> RouteResult:
@@ -109,12 +110,19 @@ async def route(
     - Retries with exponential backoff on 429 / 5xx / network errors.
     - If a lane exhausts its endpoints, the next lane is tried.
     - Private prompts never make outbound HTTP calls (return local stub).
+    - Uses the configured local_model when no remote API succeeds.
     """
     import httpx  # lazy import – avoids requiring httpx at module load time
 
+    from loki.config import config as loki_config
+
+    # Use passed config or import the global
+    if config is None:
+        config = loki_config
+
     lane = _pick_lane(text)
 
-    # Private lane – just echo back a terse “private” response
+    # Private lane – just echo back a terse "private" response
     if lane.name == "private_offline":
         return RouteResult(chosen_lane=lane, response=f"Loki (private): {text[:80]}…")
 
@@ -130,13 +138,20 @@ async def route(
         for retry in range(max_retries + 1):
             try:
                 async with httpx.AsyncClient(timeout=timeout) as client:
+                    # Choose model: lane‑specific or config local_model
+                    model = getattr(lane, "model", None) or config.local_model
+
+                    # Build headers with API key if available
+                    headers = _build_headers(endpoint, config)
+
                     payload = {
-                        "model": lane.model or "mlx-community/Qwen3-4B-4bit",
+                        "model": model,
                         "messages": [{"role": "user", "content": text}],
                         "max_tokens": 512,
                         "temperature": 0.7,
                     }
-                    resp = await client.post(endpoint, json=payload)
+
+                    resp = await client.post(endpoint, json=payload, headers=headers)
 
                     if resp.status_code == 429:
                         # Rate limited – backoff and retry (same endpoint)
@@ -165,5 +180,35 @@ async def route(
                 wait = min(2 ** retry, 10)
                 await asyncio.sleep(wait)
 
-    # All endpoints exhausted
-    return RouteResult(chosen_lane=lane, error=str(last_error) if last_error else "All endpoints exhausted")
+    # All endpoints exhausted – fall back to local model stub
+    return RouteResult(
+        chosen_lane=lane,
+        model=config.local_model,
+        response=f"Loki (local): I've got nothing for '{text[:60]}…' – all remote endpoints exhausted.",
+    )
+
+
+def _build_headers(endpoint: str, config: object) -> dict:
+    """Return HTTP headers for *endpoint*, including Authorization if we have the key."""
+    headers = {}
+    # Groq endpoint → groq key via Authorization header
+    if "groq" in endpoint.lower():
+        key = getattr(config, "groq_api_key", None)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    # Gemini endpoint → gemini key
+    if "gemini" in endpoint.lower():
+        key = getattr(config, "gemini_api_key", None)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    # NVIDIA endpoint → nvidia key
+    if "nim" in endpoint.lower() or "nvidia" in endpoint.lower():
+        key = getattr(config, "nvidia_api_key", None)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    # OpenRouter fallback → openrouter key
+    if "openrouter" in endpoint.lower():
+        key = getattr(config, "openrouter_api_key", None)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    return headers

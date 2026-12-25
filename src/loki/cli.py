@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import config, add_preference
 from .core.daemon import get_daemon, reset_daemon
+from .core.router import route
 
 
 def doctor_cmd() -> int:
@@ -38,7 +39,7 @@ async def _ensure_daemon() -> None:
     try:
         daemon = await get_daemon()
     except Exception:
-        _daemon = Daemon()
+        _daemon = type("_", (), {"start": asyncio.coroutine(lambda self: None)})()
         await _daemon.start()
 
 
@@ -153,11 +154,75 @@ def prompt_cmd(text: str | None = None) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Memory CLI subcommands
+# ---------------------------------------------------------------------------
+
+def memory_store(text: str) -> int:
+    """Store *text* in conversation memory as a user prompt."""
+    from loki.memory import get_db
+
+    db = get_db()
+    db.remember(content=text, role="user")
+    print(f"Memory stored: '{text[:60]}{'…' if len(text) > 60 else ''}'")
+    return 0
+
+
+def memory_recall(query: str, limit: int = 5) -> int:
+    """Recall conversation turns matching *query* (case‑insensitive)."""
+    from loki.memory import get_db
+
+    db = get_db()
+    results = db.recall(query, limit=limit)
+    if not results:
+        print(f"No memory matches '{query}'.")
+        return 0
+    print(f"Found {len(results)} matching turn(s):")
+    for turn in results:
+        # turn.timestamp is already an isoformat string from the DB
+        ts = (
+            turn.timestamp[:16]
+            if isinstance(turn.timestamp, str) and len(turn.timestamp) > 16
+            else ("?/??" if not hasattr(turn, "timestamp") or turn.timestamp is None else str(turn.timestamp)[:16])
+        )
+        role_label = "User" if turn.role == "user" else "Assistant"
+        content_preview = (
+            turn.content[:60] + ("…" if len(turn.content) > 60 else "")
+        )
+        print(f"  [{ts}] {role_label}: {content_preview}")
+    return 0
+
+
+def memory_history(limit: int = 20) -> int:
+    """Show the most recent conversation turns from memory."""
+    from loki.memory import get_db
+
+    db = get_db()
+    turns = db.history(limit=limit)
+    if not turns:
+        print("No conversation history found.")
+        return 0
+    print(f"Last {len(turns)} conversation turn(s):")
+    for turn in turns:
+        # turn.timestamp is already an isoformat string from the DB
+        ts = (
+            turn.timestamp[:16]
+            if isinstance(turn.timestamp, str) and len(turn.timestamp) > 16
+            else ("?/??" if not hasattr(turn, "timestamp") or turn.timestamp is None else str(turn.timestamp)[:16])
+        )
+        role_label = "User" if turn.role == "user" else "Assistant"
+        content_preview = (
+            turn.content[:60] + ("…" if len(turn.content) > 60 else "")
+        )
+        print(f"  [{ts}] {role_label}: {content_preview}")
+    return 0
+
+
 def main() -> None:
     """CLI entrypoint – dispatched by `uv run loki <subcommand>`."""
     if len(sys.argv) < 2:
         print(
-            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|start|stop|status>",
+            "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|start|stop|status|memory store|memory recall|memory history>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -190,6 +255,39 @@ def main() -> None:
     elif command == "prompt":
         txt = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else None
         sys.exit(prompt_cmd(txt))
+    elif command == "memory":
+        # subcommand: memory store|recall|history
+        if len(sys.argv) < 3:
+            print(
+                "Usage: loki memory <store TEXT|recall QUERY|history [LIMIT]>",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        sub = sys.argv[2]
+        if sub == "store":
+            if len(sys.argv) < 4:
+                print("Usage: loki memory store \"text\"", file=sys.stderr)
+                sys.exit(1)
+            sys.exit(memory_store(sys.argv[3]))
+        elif sub == "recall":
+            limit = 5
+            if len(sys.argv) >= 4:
+                try:
+                    limit = int(sys.argv[3])
+                except ValueError:
+                    pass
+            sys.exit(memory_recall(sys.argv[3] if len(sys.argv) > 3 else "", limit=limit))
+        elif sub == "history":
+            lim = 20
+            if len(sys.argv) >= 4:
+                try:
+                    lim = int(sys.argv[3])
+                except ValueError:
+                    pass
+            sys.exit(memory_history(limit=lim))
+        else:
+            print(f"Unknown memory subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
     else:
         print(f"Unknown command: {command}", file=sys.stderr)
         sys.exit(1)

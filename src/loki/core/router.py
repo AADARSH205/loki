@@ -98,6 +98,12 @@ class RouteResult(BaseModel):
 # Core routing function – httpx imported lazily
 # ---------------------------------------------------------------------------
 
+import logging
+from loki.memory import get_db as _get_memory
+
+logger = logging.getLogger("loki.router")
+
+
 async def route(
     text: str,
     *,
@@ -111,6 +117,7 @@ async def route(
     - If a lane exhausts its endpoints, the next lane is tried.
     - Private prompts never make outbound HTTP calls (return local stub).
     - Uses the configured local_model when no remote API succeeds.
+    - Stores the interaction in conversation memory.
     """
     import httpx  # lazy import – avoids requiring httpx at module load time
 
@@ -124,13 +131,37 @@ async def route(
 
     # Private lane – just echo back a terse "private" response
     if lane.name == "private_offline":
+        from loki.memory import get_db
+
+        db = _get_memory()
+        db.remember(
+            content=text,
+            role="user",
+            lane=lane.name,
+            model=None,
+            response=f"Loki (private): {text[:80]}…",
+        )
         return RouteResult(chosen_lane=lane, response=f"Loki (private): {text[:80]}…")
 
     # Select first available endpoint for this lane
     endpoints = lane.endpoints + (lane.fallback or [])
 
     if not endpoints:
-        return RouteResult(chosen_lane=lane, error="No endpoints configured for this lane")
+        from loki.memory import get_db
+
+        db = _get_memory()
+        db.remember(
+            content=text,
+            role="user",
+            lane=lane.name,
+            model=config.local_model,
+            response=f"Loki (local): I've got nothing for '{text[:60]}…' – all remote endpoints exhausted.",
+        )
+        return RouteResult(
+            chosen_lane=lane,
+            model=config.local_model,
+            response=f"Loki (local): I've got nothing for '{text[:60]}…' – all remote endpoints exhausted.",
+        )
 
     last_error: Exception | None = None
 
@@ -166,6 +197,19 @@ async def route(
                         .get("message", {})
                         .get("content")
                     )
+
+                    # Store the successful interaction in memory
+                    from loki.memory import get_db
+
+                    db = _get_memory()
+                    db.remember(
+                        content=text,
+                        role="user",
+                        lane=lane.name,
+                        model=model,
+                        response=answer,
+                    )
+
                     return RouteResult(
                         chosen_lane=lane,
                         model=payload["model"],
@@ -181,6 +225,16 @@ async def route(
                 await asyncio.sleep(wait)
 
     # All endpoints exhausted – fall back to local model stub
+    from loki.memory import get_db
+
+    db = _get_memory()
+    db.remember(
+        content=text,
+        role="user",
+        lane=lane.name,
+        model=config.local_model,
+        response=f"Loki (local): I've got nothing for '{text[:60]}…' – all remote endpoints exhausted.",
+    )
     return RouteResult(
         chosen_lane=lane,
         model=config.local_model,

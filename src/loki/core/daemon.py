@@ -3,11 +3,37 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket as sock_mod
 from pathlib import Path
 
 from loki.config import config
 
+# ConnectionRefusedError is a built-in Python exception, not on the socket module
+
 logger = logging.getLogger("loki.daemon")
+
+
+def is_socket_alive(sock_path: Path) -> bool:
+    """Check if a Unix socket is alive with a non-blocking connect (0.2s timeout).
+
+    Returns:
+        True if the socket exists and accepts a connection.
+        False on FileNotFoundError, ConnectionRefusedError, or OSError.
+    """
+    if not sock_path.exists():
+        return False
+    try:
+        s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+        s.settimeout(0.2)
+        s.connect(str(sock_path))
+        s.close()
+        return True
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        try:
+            s.close()
+        except Exception:
+            pass
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -45,14 +71,28 @@ class Daemon:
         self._state = ServerState.IDLE
         self._abort_event = asyncio.Event()
         self._task: asyncio.Task | None = None
+        self._worker_pid: int | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
+    def set_worker_pid(self, pid: int) -> None:
+        """Register a worker PID to be killed when abort is received."""
+        self._worker_pid = pid
+
     async def start(self) -> None:
-        """Start the unix‑socket server, removing any old socket file."""
-        if self.socket_path.exists():
+        """Start the unix‑socket server, removing any old socket file.
+
+        If a stale socket file exists (process died without cleanup),
+        it is automatically unlinked before binding so that the new
+        server can take the same path.
+        """
+        if self.socket_path.exists() and not is_socket_alive(self.socket_path):
+            logger.warning(
+                "Stale socket file detected at %s – unlinking before restart",
+                self.socket_path,
+            )
             self.socket_path.unlink()
         self._server = await asyncio.start_unix_server(
             self._handle_client, str(self.socket_path)
@@ -171,7 +211,34 @@ class Daemon:
         writer.write((payload + "\n").encode())
         await writer.drain()
 
+    async def abort(self) -> None:
+        """Send an abort message through the daemon socket.
 
+        Used by the verify-mac abort pipeline test to confirm the worker
+        dies within 1s.  If a worker PID has been registered via
+        ``set_worker_pid()``, that process will be killed.
+        """
+        # Kill tracked worker process if any
+        if self._worker_pid is not None:
+            try:
+                import os
+                os.kill(self._worker_pid, 9)  # SIGKILL
+                logger.info("Killed worker process %d", self._worker_pid)
+            except ProcessLookupError:
+                logger.debug("Worker process %d already gone", self._worker_pid)
+            except Exception as e:
+                logger.debug("Failed to kill worker %d: %s", self._worker_pid, e)
+
+        if self._server is None:
+            return
+        try:
+            reader, writer = await asyncio.open_unix_connection(path=str(self.socket_path))
+            writer.write(json.dumps({"type": "abort"}.encode() + b"\n").encode())
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+        except Exception:
+            logger.debug("Abort message could not be sent")
 # ---------------------------------------------------------------------------
 # Module‑level convenience
 # ---------------------------------------------------------------------------

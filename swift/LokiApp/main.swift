@@ -7,283 +7,149 @@ import Cocoa
 import SwiftUI
 import Foundation
 
-// ── HUD State ──────────────────────────────────────────────────────────────
+// ── Protocol for typing the delegate ──────────────────────────────────────────
 
-enum HUDState: String, Codable {
-    case idle = "idle"
-    case listening = "listening"
-    case thinking = "thinking"
-    case acting = "acting"
-    case speaking = "speaking"
-    case alert = "alert"
+@objc protocol HUDAppDelegateProtocol: NSObjectProtocol {
+    @objc optional func application(_ application: NSApplication,
+                                    didFinishLaunchingWithOptions launchOptions: [NSObject: Any]?) -> Bool
+    @objc optional func applicationWillTerminate(_ notification: Notification)
 }
 
-// ── HUD Controller ────────────────────────────────────────────────────────
+// ── AppDelegate class ────────────────────────────────────────────────────────
 
-class HUDController: ObservableObject {
-    @Published var uiState: HUDState = .idle
-    @Published var label: String = ""
-    @Published var isVisible: Bool = false
+class AppDelegate: NSObject, HUDAppDelegateProtocol {
+    // ---------------------------------------------------------------
+    // MARK: - NSApplicationDelegate
+    // ---------------------------------------------------------------
 
-    private var hudFileHandle: FileHandle?
-    private let sockPath = NSHomeDirectory() + "/.loki/hud.sock"
-
-    private var lastEscPress: Date?
-    private let doubleEscInterval = 0.4
-
-    init() {
-        setupSocketClient()
-        setupEscapeMonitor()
-    }
-
-    deinit {
-        // Avoid throwing in deinit
-        hudFileHandle = nil
-    }
-
-    private func setupSocketClient() {
-        _tryConnect()
-        // Retry every 2s
-        let _ = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?._tryConnect()
+    func application(_ application: NSApplication,
+                     didFinishLaunchingWithOptions launchOptions: [NSObject: Any]?) -> Bool {
+        // --- Create socket directory and bind AF_UNIX SOCK_STREAM server ---
+        print("SWIFT: applicationDidFinishLaunching called")
+        let sockPath = NSHomeDirectory() + "/.loki/hud.sock"
+        // Ensure parent directory exists (NSHomeDirectory() returns full path)
+        let parentPath = (sockPath as NSString).deletingLastPathComponent
+        if !FileManager.default.fileExists(atPath: parentPath) {
+            try? FileManager.default.createDirectory(atPath: parentPath,
+                                                     withIntermediateDirectories: true)
         }
+        // Unlink stale socket so bind can succeed (throws; we ignore)
+        try? FileManager.default.removeItem(atPath: sockPath)
+
+        // Create AF_UNIX SOCK_STREAM socket
+        let sd = socket(AF_UNIX, SOCK_STREAM, 0)
+        if sd >= 0 {
+            var sockAddress = sockaddr_un(sockPath)
+            let sockAddressLen = sockAddress.len
+            withUnsafePointer(to: &sockAddress) { ptr in
+                let raw = UnsafeRawPointer(ptr).assumingMemoryBound(to: sockaddr.self)
+                if Darwin.bind(sd, raw, sockAddressLen) == 0 {
+                    if Darwin.listen(sd, 5) == 0 {
+                        // Accept loop in background queue
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            self.acceptLoop(sd)
+                        }
+                        // Log success to hud.log
+                        let logMsg = "HUD server listening on \(sockPath)\n"
+                        if let data = logMsg.data(using: .utf8) {
+                            let logFilePath = NSHomeDirectory() + "/.loki/hud.log"
+                            let fh = FileHandle(forWritingAtPath: logFilePath)
+                            fh?.seekToEndOfFile()
+                            fh?.write(data)
+                            fh?.closeFile()
+                        }
+                        print(logMsg)
+                    }
+                }
+            }
+        } else {
+            print("HUD socket create failed: \(String(cString: strerror(errno)))")
+        }
+
+        // Log startup
+        let startupMsg = "Loki HUD application did finish launching\n"
+        let startupLogPath = NSHomeDirectory() + "/.loki/hud.log"
+        // Ensure the log file exists (FileHandle(forWritingAtPath:) returns nil if missing)
+        FileManager.default.createFile(atPath: startupLogPath, contents: nil, attributes: nil)
+        if let d = startupMsg.data(using: .utf8) {
+            let fh = FileHandle(forWritingAtPath: startupLogPath)
+            fh?.seekToEndOfFile()
+            fh?.write(d)
+            fh?.closeFile()
+        }
+
+        return true
     }
 
-    private func _tryConnect() {
-        guard let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: sockPath)) else {
-            hudFileHandle = nil
-            return
-        }
-        hudFileHandle = fh
-        readLoop(handle: fh)
+    func applicationWillTerminate(_ notification: Notification) {
+        // Unlink stale socket on termination
+        let sockPath = NSHomeDirectory() + "/.loki/hud.sock"
+        try? FileManager.default.removeItem(atPath: sockPath)
     }
 
-    private func readLoop(handle: FileHandle) {
-        // Read available data
-        let maxLen = 4096
-        let data = handle.readData(ofLength: maxLen)
-        if data.count > 0, let text = String(data: data, encoding: .utf8) {
-            processIncoming(text)
-        }
-        // Re-register read if still alive
-        if hudFileHandle != nil {
-            readLoop(handle: hudFileHandle!)
+    // MARK: - Accept loop
+
+    private func acceptLoop(_ sd: Int32) {
+        while true {
+            let clientfd = accept(sd, nil, nil)
+            if clientfd < 0 { continue }
+
+            // Read one NDJSON line from client
+            let readBuf = UnsafeMutablePointer<CChar>.allocate(capacity: 4097)
+            let bytesRead = read(clientfd, readBuf, 4096)
+            if bytesRead > 0 {
+                readBuf[bytesRead] = 0 // null-terminate
+                if let text = String(cString: readBuf, encoding: .utf8) {
+                    self.processIncoming(text)
+                }
+            }
+            close(clientfd)
+            readBuf.deallocate()
         }
     }
 
     private func processIncoming(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .newlines)
-        if trimmed.isEmpty { return }
-        processNDJSON(trimmed)
-    }
+        guard !trimmed.isEmpty else { return }
 
-    private func processNDJSON(_ line: String) {
-        guard let data = line.data(using: .utf8),
+        // Parse NDJSON
+        guard let data = trimmed.data(using: .utf8),
               let msg = try? JSONSerialization.jsonObject(with: data, options: []),
               let dict = msg as? [String: Any],
-              let type = dict["type"] as? String else { return }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            switch type {
-            case "status":
-                let stateStr = dict["state"] as? String ?? "idle"
-                // Auto-fade to idle after delay unless alert/speaking
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                    if self.uiState != .speaking && self.uiState != .alert {
-                        self.uiState = .idle
-                        self.label = ""
-                    }
-                }
-                // Update state and label from the event
-                if let state = HUDState(rawValue: stateStr) {
-                    self.uiState = state
-                }
-                self.label = dict["label"] as? String ?? ""
-            case "abort":
-                triggerDoubleEsc()
-            default:
-                break
+              let type = dict["type"] as? String else {
+            // Log parse error
+            let logPath = NSHomeDirectory() + "/.loki/hud.log"
+            if let d = ("HUD parse error: cannot parse NDJSON: \(trimmed)\n").data(using: .utf8) {
+                let fh = FileHandle(forWritingAtPath: logPath)
+                fh?.seekToEndOfFile()
+                fh?.write(d)
+                fh?.closeFile()
             }
+            return
+        }
+
+        // Dispatch to main queue for HUD UI updates
+        DispatchQueue.main.async {
+            // Print the event to console (visible in deploy script output)
+            print("HUD event received: type=\(type) state=\(dict["state"] as? String ?? "idle") label=\(dict["label"] as? String ?? "")")
         }
     }
+}
 
-    private func setupEscapeMonitor() {
-        NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == 0x35 {
-                self.triggerDoubleEsc()
-            }
-        }
+// ── sockaddr_un helper ─────────────────────────────────────────────────────
+
+private struct sockaddr_un {
+    var len: socklen_t
+    var family: Int8
+    var path: [Int8]
+
+    init(_ path: String) {
+        self.len = socklen_t(MemoryLayout<sockaddr_un>.size)
+        self.family = Int8(AF_UNIX)
+        // Pad to maximal path length
+        let p = path.cString(using: .utf8)!.map { Int8($0) }
+        // sockaddr_un path component is typically 108 chars on macOS
+        let maxPath = 108
+        self.path = p + [Int8](repeating: 0, count: maxPath - p.count)
     }
-
-    private func triggerDoubleEsc() {
-        let now = Date()
-        if let last = lastEscPress, abs(now.timeIntervalSince(last)) <= doubleEscInterval {
-            postEscEvent(down: true, up: true)
-            postEscEvent(down: true, up: true)
-            lastEscPress = nil
-        } else {
-            lastEscPress = now
-            DispatchQueue.main.asyncAfter(deadline: .now() + doubleEscInterval) {
-                self.lastEscPress = nil
-            }
-        }
-    }
-
-    private func postEscEvent(down downFlag: Bool, up upFlag: Bool) {
-        if downFlag {
-            let downEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0x35, keyDown: true)
-            downEvent?.post(tap: .cghidEventTap)
-        }
-        if upFlag {
-            let upEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0x35, keyDown: false)
-            upEvent?.post(tap: .cghidEventTap)
-        }
-    }
-
-    func setState(_ state: HUDState, label: String = "") {
-        self.uiState = state
-        self.label = label
-    }
-
-    func setVisible(_ visible: Bool) {
-        self.isVisible = visible
-        if let window = NSApplication.shared.windows.first {
-            window.ignoresMouseEvents = !visible
-        }
-    }
-
-    @objc func toggleHUD(_ sender: Any) {
-        setVisible(!isVisible)
-    }
-
-    @objc func triggerAbort(_ sender: Any) {
-        triggerDoubleEsc()
-    }
-
-    @objc func showPermissionStatus(_ sender: Any) {
-        let trusted = AXIsProcessTrusted()
-        print("Accessibility trusted: \(trusted)")
-    }
-
-    @objc func quitApp(_ sender: Any) {
-        NSApplication.shared.terminate(sender)
-    }
-} // end class HUDController
-
-// ── HUD Content View (AppKit-based, no @State macro) ─────────────────────
-
-struct HUDContentView: View {
-    @ObservedObject var controller: HUDController
-
-    var body: some View {
-        VStack(spacing: 2) {
-            // Pulse-indicating circle
-            Circle()
-                .fill(Color.gray.opacity(0.4))
-                .frame(width: 20, height: 20)
-
-            Text(controller.label)
-                .font(.system(size: 8, weight: .medium, design: .monospaced))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-                .padding(.horizontal, 3)
-                .padding(.vertical, 1)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.8))
-                .cornerRadius(2)
-        }
-        .frame(width: 100, height: 100)
-        .background(Color.black.opacity(0.3))
-    }
-} // end HUDContentView
-
-// ── HUD Window Maker ──────────────────────────────────────────────────────
-
-func makeHUDWindow(_ controller: HUDController) -> NSWindow {
-    // Use a combination of style masks available in this Swift version
-    let styleMask: NSWindow.StyleMask = .borderless
-
-    let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
-        styleMask: styleMask,
-        backing: .buffered,
-        defer: false
-    )
-
-    window.isReleasedWhenClosed = false
-    window.ignoresMouseEvents = true  // click-through when idle
-    window.level = .floating
-    window.backgroundColor = .clear
-    window.hasShadow = false
-
-    // Position near top-center of main screen
-    if let screen = NSScreen.main {
-        let screenFrame = screen.frame
-        window.setFrameOrigin(CGPoint(
-            x: screenFrame.midX - 50,
-            y: screenFrame.minY + 10
-        ))
-    }
-
-    // Close behavior
-    window.collectionBehavior = .canJoinAllSpaces
-
-    let host = NSHostingView(rootView: HUDContentView(controller: controller))
-    window.contentView = host
-
-    return window
-} // end makeHUDWindow
-
-// ── Menu Bar Status Item ──────────────────────────────────────────────────
-
-func createMenuBarItem(_ controller: HUDController) -> NSStatusItem {
-    let statusItem = NSStatusItem()
-    statusItem.length = NSStatusItem.variableLength
-    let button = statusItem.button!
-    button.title = "🛡️"
-
-    let menu = NSMenu()
-
-    let toggle = NSMenuItem(title: "Toggle HUD", action: #selector(HUDController.toggleHUD(_:)), keyEquivalent: "t")
-    menu.addItem(toggle)
-
-    let abort = NSMenuItem(title: "Trigger Abort", action: #selector(HUDController.triggerAbort(_:)), keyEquivalent: "a")
-    menu.addItem(abort)
-
-    let perm = NSMenuItem(title: "Permission Status", action: #selector(HUDController.showPermissionStatus(_:)), keyEquivalent: "")
-    menu.addItem(perm)
-
-    menu.addItem(NSMenuItem.separator())
-
-    let quit = NSMenuItem(title: "Quit Loki HUD", action: #selector(HUDController.quitApp(_:)), keyEquivalent: "q")
-    menu.addItem(quit)
-
-    statusItem.menu = menu
-    return statusItem
-} // end createMenuBarItem
-
-// ── App entry point ──────────────────────────────────────────────────────
-//
-// Note: @main is NOT defined here. The build script compiles a separate
-// entry-point file (dist/main.swift) that provides @main via LokiEntryPoint.
-// This file provides HUDController, HUDContentView, makeHUDWindow, etc.
-//
-// If compiled directly as `swiftc -O main.swift -o bin/loki-hud`,
-// uncomment the @main block below and ensure no top-level code exists.
-
-// @main
-// struct LokiHUDApp: App {
-//     @StateObject private var controller = HUDController()
-//     var body: some Scene {
-//         WindowGroup { EmptyView() }
-//     }
-//     init() { _ = createMenuBarItem(controller) }
-// }
-
-// When build_app.sh compiles this, it uses a separate entry-point file
-// that sets up NSApplicationMain.
-//
-// For direct swiftc -o compilation without the entry-point file:
-//   swiftc -O -parse-as-library main.swift ...   (library only, no main)
-//
-// The types and functions defined here are shared between both modes.
+}

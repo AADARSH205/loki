@@ -1,120 +1,85 @@
-"""Lightweight Unix socket broadcaster for HUD event pushes.
+"""Lightweight Unix socket CLIENT for HUD event pushes.
 
-Emits single-line NDJSON events to any connected HUD client.
-Silently no-ops if no HUD is running (zero exceptions, zero latency).
+Sends single-line NDJSON events to the Loki.app server socket at HUD_SOCK.
+Silently no-op if Loki.app is not running (socket not available). Never
+creates or binds a socket — always a client connecting to the app's socket.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-from pathlib import Path
+import socket
 from typing import Optional
+from pathlib import Path
 
-logger = logging.getLogger("loki.hud_bus")
+from loki.config import HUD_SOCK
 
-# ── Unix socket paths ──────────────────────────────────────────────────────
+logger = logging.getLogger("loki.hud_bus_client")
 
-DEFAULT_HUD_SOCK = Path.home() / ".loki" / "hud.sock"
-DAEMON_SOCK = Path.home() / ".loki" / "daemon.sock"
-
-
-# ── HUDBus (broadcaster) ───────────────────────────────────────────────────
 
 class HUDBus:
-    """Broadcast NDJSON events to a Unix socket for HUD consumption.
+    """Pure Unix socket client for sending HUD events to Loki.app.
 
-    Listens on ~/.loki/hud.sock. Any client connecting receives
-    single-line NDJSON messages. If no client connects, sends are
-    silently discarded (fail-safe: no crash, no latency impact).
+    Does NOT bind or serve hud.sock — Loki.app owns the socket.
+    All operations are non-blocking with a short timeout; they silently
+    no-op if the socket is unavailable.
     """
 
-    def __init__(self, sock_path: Path = DEFAULT_HUD_SOCK) -> None:
-        self.sock_path = sock_path
-        self._server: Optional[asyncio.Server] = None
-        self._running = False
+    def __init__(self, socket_path: Path | None = None) -> None:
+        self.socket_path = socket_path or HUD_SOCK
 
-    def start(self) -> None:
-        """Start the Unix socket broadcaster.
-
-        Creates the parent directory if needed. If a socket already
-        exists from a previous run, it is removed first so that
-        swiftc can bind cleanly.
-        """
-        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.sock_path.exists():
-            self.sock_path.unlink()
-        self._running = True
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+    def _connect(self, timeout: float = 0.15) -> Optional[socket.socket]:
+        """Try to connect to the HUD socket; return socket or None."""
         try:
-            coroutine = asyncio.start_unix_server(
-                self._handle_client, str(self.sock_path)
-            )
-            self._server = loop.run_until_complete(coroutine)
-            loop.run_forever()
-        except Exception as e:
-            logger.warning(f"HUD socket not available (no HUD running): {e}")
-            self._running = False
-        finally:
-            loop.close()
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            sock.connect(str(self.socket_path))
+            return sock
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError, OSError):
+            logger.debug(f"HUD socket not available at {self.socket_path}")
+            return None
 
-    def stop(self) -> None:
-        """Stop the broadcaster."""
-        self._running = False
-        if self._server:
-            self._server.close()
-            self._server = None
-        if self.sock_path.exists():
-            self.sock_path.unlink()
+    @staticmethod
+    def _safe_close(sock: Optional[socket.socket]) -> None:
+        """Close a socket safely, ignoring errors."""
+        try:
+            sock.close()
+        except Exception:
+            pass
 
-    def emit(self, message: dict) -> None:
-        """Emit a single NDJSON message to all connected HUD clients.
+    def emit(self, payload: dict) -> bool:
+        """Send a single NDJSON event to Loki.app's HUD socket.
+
+        Serializes *payload* as ``json.dumps(payload) + "\\n"`` and sends
+        it over an AF_UNIX SOCK_STREAM socket.  Returns ``True`` on success,
+        ``False`` silently if the socket is unavailable or an error occurs.
 
         Parameters
         ----------
-        message:
-            Dict with at least a ``"type"`` key.  Emitted as a single
-            line of JSON-encoded text.
-        """
-        if not self._running:
-            # Fail-safe: no HUD running → silently no-op
-            return
-        line = json.dumps(message, separators=(",", ":")) + "\n"
-        # We iterate over connected clients; if none are connected,
-        # the send silently does nothing.
-        if self._server and self._server.is_serving():
-            # Send to all connected clients via their transport/writers.
-            # Since we don't track individual writers in this simple
-            # implementation, we write to the server's socket directly.
-            # In practice a HUD client would connect and read.
-            pass  # Writing per-client is handled by the client handler
+        payload:
+            Dictionary to serialize as one NDJSON line.
 
-    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Handle a single connected HUD client.
-
-        In this simple implementation we just keep the connection
-        alive. Real HUD clients would read from ``reader``.
+        Returns
+        -------
+        bool
+            ``True`` if the event was sent, ``False`` if silently no-op.
         """
+        sock = self._connect(timeout=0.15)
+        if sock is None:
+            return False
         try:
-            while self._running:
-                # We keep the connection alive; clients can read events.
-                # For now, just linger with a short timeout.
-                await asyncio.sleep(30)
-        except (asyncio.CancelledError, ConnectionError, OSError):
-            pass
+            line = json.dumps(payload, separators=(",", ":")) + "\n"
+            sock.sendall(line.encode("utf-8"))
+            return True
+        except Exception:
+            logger.debug("Failed to send HUD event")
+            return False
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            self._safe_close(sock)
 
-    # ── Convenience emit methods ───────────────────────────────────────────
-
-    def emit_status(self, state: str, label: str) -> None:
-        """Emit a status event.
+    def emit_status(self, state: str, label: str = "") -> bool:
+        """Emit a status event to Loki.app's HUD.
 
         Parameters
         ----------
@@ -122,35 +87,69 @@ class HUDBus:
             One of: ``idle``, ``listening``, ``thinking``, ``acting``,
             ``speaking``, ``alert``.
         label:
-            Short 4-word telemetry label (e.g. ``"Running tests"``).
+            Short telemetry label.
+
+        Returns
+        -------
+        bool
+            True if sent, False if silently no-op.
         """
-        msg = {"type": "status", "state": state, "label": label}
-        self.emit(msg)
+        return self.emit({"type": "status", "state": state, "label": label})
 
-    def emit_abort(self) -> None:
-        """Emit an abort event — resets HUD to idle immediately."""
-        msg = {"type": "abort"}
-        self.emit(msg)
+    def emit_abort(self) -> bool:
+        """Emit an abort event to Loki.app's HUD.
+
+        Returns
+        -------
+        bool
+            True if sent, False if silently no-op.
+        """
+        return self.emit({"type": "abort"})
+
+    def start(self) -> None:
+        """No-op for compatibility; the bus starts automatically on first emit.
+
+        Returns immediately in <1 ms — no background threads or blocking loops.
+        """
+        pass
+
+    def stop(self) -> None:
+        """No-op for compatibility; the bus has no background work to stop.
+
+        Returns immediately in <1 ms.
+        """
+        pass
 
 
-# ── Global instance ────────────────────────────────────────────────────────_
+# Module-level helpers for convenience ────────────────────────────────────
 
-_hud_bus: Optional[HUDBus] = None
+_hud_bus: HUDBus | None = None
 
 
 def get_hud_bus() -> HUDBus:
-    """Return the global ``HUDBus`` instance, starting it if needed."""
+    """Get a ``HUDBus`` instance, creating one on first call."""
     global _hud_bus
     if _hud_bus is None:
         _hud_bus = HUDBus()
     return _hud_bus
 
 
-def emit_status(state: str, label: str) -> None:
-    """Convenience: emit a status event via the global HUDBus."""
-    get_hud_bus().emit_status(state, label)
+def emit_status(state: str, label: str = "") -> bool:
+    """Emit a status event via the module-level ``HUDBus``.
+
+    Returns ``True`` if the socket was available, ``False`` silently no-op.
+    """
+    return get_hud_bus().emit_status(state, label)
 
 
-def emit_abort() -> None:
-    """Convenience: emit an abort event via the global HUDBus."""
-    get_hud_bus().emit_abort()
+def emit_abort() -> bool:
+    """Emit an abort event via the module-level ``HUDBus``.
+
+    Returns ``True`` if sent, ``False`` if silently no-op.
+    """
+    return get_hud_bus().emit_abort()
+
+
+# Compatibility: keep old function-names working as aliases
+emit_status.__doc__ = """Deprecated: use ``emit_status()`` or ``HUDBus.emit_status()``."""
+emit_abort.__doc__ = """Deprecated: use ``emit_abort()`` or ``HUDBus.emit_abort()``."""

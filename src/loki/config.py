@@ -5,6 +5,12 @@ from pathlib import Path
 from pydantic import BaseModel, Field, SecretStr
 
 
+# ── Two Unix socket paths (ONE source of truth) ───────────────────────────────
+# Never hardcode these paths in source code; import from here instead.
+DAEMON_SOCK: Path = Path.home() / ".loki" / "loki.sock"
+HUD_SOCK: Path = Path.home() / ".loki" / "hud.sock"
+
+
 class LokiConfig(BaseModel):
     """Pydantic settings for Loki.
 
@@ -50,7 +56,7 @@ class LokiConfig(BaseModel):
             OPENROUTER_API_KEY=xxxx
             LOKI_LOCAL_MODEL=mlx-community/Qwen3-4B-4bit
         """
-        env_path = cls.__fields__["env_path"].default_factory()
+        env_path = cls.model_fields["env_path"].default_factory()
         if env_path.exists():
             # Simple key=value parsing (no extra deps)
             local_env = {}

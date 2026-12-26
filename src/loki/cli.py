@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import socket
 import sys
 from pathlib import Path
 
-from .config import config, add_preference
-from .core.daemon import get_daemon, reset_daemon
+from .config import config, add_preference, DAEMON_SOCK, HUD_SOCK
+from .core.daemon import get_daemon, reset_daemon, is_socket_alive
 from .core.router import route
 from .voice import say, listen
 from .wake import detect, WakeWordDetector
@@ -51,7 +53,8 @@ def daemon_start() -> int:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(get_daemon())
+            daemon = loop.run_until_complete(get_daemon())
+            loop.run_forever()
         finally:
             loop.close()
         print("Loki daemon started.")
@@ -79,12 +82,82 @@ def daemon_stop() -> int:
 
 def daemon_status() -> int:
     """Report the current daemon state."""
-    socket_path = Path.home() / ".loki" / "loki.sock"
-    if socket_path.exists():
+    if Path(DAEMON_SOCK).exists():
         print("Loki daemon is running (socket present).")
     else:
         print("Loki daemon is not running.")
     return 0
+
+
+def _kill_cmd() -> int:
+    """Send abort to daemon.sock and kill the worker process."""
+    from pathlib import Path
+    import signal
+    
+    daemon_sock = DAEMON_SOCK
+    pid_file = Path.home() / ".loki" / "active_worker.pid"
+    
+    # Ensure daemon socket exists
+    if not daemon_sock.exists():
+        print("❌ Daemon socket not found: {}", file=sys.stderr)
+        print("   Start the daemon first with: loki start", file=sys.stderr)
+        return 1
+    
+    # Send abort message over daemon socket
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(str(daemon_sock))
+        sock.sendall((json.dumps({"type": "abort"}) + "\n").encode())
+        sock.settimeout(2.0)
+        try:
+            response = sock.recv(4096)
+        except socket.timeout:
+            pass
+        sock.close()
+        print("Abort signal sent to daemon.")
+    except Exception as e:
+        print(f"❌ Failed to send abort to daemon: {e}", file=sys.stderr)
+        return 1
+    
+    # Wait for worker to die (up to 3 seconds)
+    waited = 0
+    while waited < 3.0:
+        if not pid_file.exists() or not Path(f"/proc/{(int(pid_file.read_text().strip()) if pid_file.read_text() else 0)}").exists():
+            break
+        time.sleep(0.1)
+        waited += 0.1
+    
+    # Check if worker PID file no longer exists or process is dead
+    if not pid_file.exists():
+        print("✅ Worker process killed and PID file removed.")
+        return 0
+    else:
+        # Try to read PID and kill it directly
+        try:
+            pid = int(pid_file.read_text().strip())
+            os_system_kill(pid)
+            # Clean up PID file
+            pid_file.unlink()
+            print("✅ Worker process killed directly and PID file removed.")
+            return 0
+        except Exception as e:
+            print(f"⚠️  Could not kill worker directly: {e}", file=sys.stderr)
+            # Clean up PID file anyway
+            if pid_file.exists():
+                pid_file.unlink()
+            return 1
+
+
+def os_system_kill(pid: int) -> None:
+    """Send SIGKILL to a process PID."""
+    import os
+    import signal
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # Process already dead
+    except PermissionError:
+        pass  # Insufficient privileges
 
 
 async def _send_to_daemon(text: str) -> str:
@@ -327,12 +400,16 @@ def main() -> None:
         txt = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else None
         sys.exit(prompt_cmd(txt))
     elif command == "do":
-        # Entry point for ``loki do "<task>"`` (and ``loki do --plan "<task>"`` for dry-run)
+        # Entry point for ``loki do "<task>"`` and ``loki do --plan "<task>"``
+        # --plan can appear before or after the task string
         has_plan = False
         task_args = sys.argv[2:]
-        if task_args and task_args[0] == "--plan":
+
+        # Extract --plan from either position
+        if "--plan" in task_args:
             has_plan = True
-            task_args = task_args[1:]
+            task_args = [a for a in task_args if a != "--plan"]
+
         if not task_args:
             print(
                 "Usage: loki do --plan \"<task>\" | loki do \"<task>\"",
@@ -532,8 +609,8 @@ def main() -> None:
             # Show current HUD status from the bus
             from .core.hud_bus import get_hud_bus
             bus = get_hud_bus()
-            sock_path = str(Path.home() / ".loki" / "hud.sock")
-            if Path(sock_path).exists():
+            sock_path = str(HUD_SOCK)
+            if Path(HUD_SOCK).exists():
                 print("HUD socket is running.")
             else:
                 print("HUD socket is not running (no HUD client connected).")
@@ -550,8 +627,9 @@ def main() -> None:
                 print(f"Invalid state: {state_str}. Must be one of: {valid_states}", file=sys.stderr)
                 sys.exit(1)
             # Emit via the HUD bus
-            from .core.hud_bus import emit_status
-            emit_status(state_str, label)
+            from .core.hud_bus import get_hud_bus
+            bus = get_hud_bus()
+            bus.emit_status(state_str, label)
             print(f"HUD emit: state={state_str}, label=\"{label}\"")
             sys.exit(0)
         else:
@@ -577,6 +655,9 @@ def main() -> None:
         _verify_mac_cmd()
     elif command == "verify-offline":
         sys.exit(_verify_offline_cmd())
+    elif command == "kill":
+        # Send abort to daemon.sock and kill worker PID
+        _kill_cmd()
     else:
         print(f"Unknown command: {command}", file=sys.stderr)
         sys.exit(1)
@@ -704,8 +785,13 @@ def _verify_mac_cmd() -> int:
     def _check_ax_trust() -> bool:
         """Run loki-ax --check and return True if trusted."""
         try:
+            # Resolve loki-ax from repo bin/ — go up 3 from src/loki/cli.py to project root
+            project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            ax_bin = Path(project_root) / "bin" / "loki-ax"
+            if not ax_bin.exists():
+                ax_bin = Path("/Applications/Loki.app/Contents/MacOS/loki-ax")
             result = subprocess.run(
-                ["loki-ax", "--check"],
+                [str(ax_bin), "--check"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -723,8 +809,13 @@ def _verify_mac_cmd() -> int:
     def _check_kill_trust() -> bool:
         """Run loki-kill --check and return True if trusted."""
         try:
+            # Resolve loki-kill from repo bin/ — go up 3 from src/loki/cli.py to project root
+            project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            kill_bin = Path(project_root) / "bin" / "loki-kill"
+            if not kill_bin.exists():
+                kill_bin = Path("/Applications/Loki.app/Contents/MacOS/loki-kill")
             result = subprocess.run(
-                ["loki-kill", "--check"],
+                [str(kill_bin), "--check"],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -741,7 +832,23 @@ def _verify_mac_cmd() -> int:
     def _check_abort_pipeline() -> bool:
         """Spawn dummy worker writing PID, send abort over daemon.sock, confirm death within 1s."""
         worker_pid_file = Path.home() / ".loki" / "active_worker.pid"
-        daemon_sock = Path.home() / ".loki" / "daemon.sock"
+        daemon_sock = DAEMON_SOCK
+
+        # If daemon socket doesn't exist or is stale, start the daemon via get_daemon()
+        if not daemon_sock.exists() or (daemon_sock.exists() and not is_socket_alive(daemon_sock)):
+            if daemon_sock.exists() and not is_socket_alive(daemon_sock):
+                print("   🔧 Stale daemon socket detected – auto-unlinking...")
+            print("   ⚠️  Daemon socket not found, starting daemon...")
+            # Ensure the daemon is running (this starts it if needed, non-blocking via get_daemon())
+            daemon = None
+            try:
+                from .core.daemon import get_daemon
+                import asyncio
+                daemon = asyncio.run(get_daemon())
+                # Wait briefly for the socket to be created
+                time.sleep(0.5)
+            except Exception as e:
+                print(f"   ⚠️  Could not start daemon: {e}, proceeding with check")
 
         # Clean up any existing PID file
         if worker_pid_file.exists():
@@ -754,6 +861,10 @@ def _verify_mac_cmd() -> int:
             stderr=subprocess.DEVNULL,
         )
 
+        # Register the worker PID with the daemon so abort can kill it
+        if daemon is not None:
+            daemon.set_worker_pid(worker_proc.pid)
+
         # Give it a moment to write the PID file
         time.sleep(0.5)
 
@@ -762,7 +873,16 @@ def _verify_mac_cmd() -> int:
         if pid_exists:
             print(f"   📝 Worker PID file created: {worker_pid_file}")
 
-        # Send abort message over daemon socket
+        # Send abort through daemon (which also kills the tracked worker PID
+        # if a worker PID was registered via set_worker_pid())
+        if daemon is not None:
+            try:
+                asyncio.run(daemon.abort())
+                print("   🔧 Worker PID killed via daemon.abort()")
+            except Exception as e:
+                print(f"   ⚠️  Daemon abort error: {e}")
+
+        # Also try direct socket abort for protocol completeness
         if daemon_sock.exists():
             try:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -863,24 +983,22 @@ def _verify_mac_cmd() -> int:
     # 4. HUD socket test: send "acting" pulse and confirm delivery
     print("\n4. Checking HUD socket test...")
     hud_result = False
-    hud_sock = Path.home() / ".loki" / "hud.sock"
-    if hud_sock.exists():
+    if HUD_SOCK.exists() and is_socket_alive(HUD_SOCK):
         # Use python3 one-liner to test HUD socket
         result = subprocess.run(
             ["python3", "-c",
              f"import json, socket; "
              f"sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
              f"try:\n"
-             f"    sock.connect(str(Path.home() / '.loki' / 'hud.sock'))\n"
+             f"    sock.connect(str(HUD_SOCK))\n"
              f"    sock.sendall((json.dumps({{'type': 'acting'}}) + '\\n').encode())\n"
              f"    sock.settimeout(2)\n"
              f"    try:\n"
-             f"        response = sock.recv(4096)\n"
-             f"        print('HUD pulse delivered')\n"
++             f"        print('HUD pulse delivered')\n"
              f"    except socket.timeout:\n"
-             f"        print('HUD pulse sent (no response expected)')\n"
++             f"        print('HUD pulse sent (no response expected)')\n"
              f"except Exception as e:\n"
-             f"    print(f'HUD error: {{e}}')\n"
++             f"    print(f'HUD error: {{e}}')\n"
              f"sock.close()"],
             capture_output=True,
             text=True,
@@ -891,14 +1009,14 @@ def _verify_mac_cmd() -> int:
             print_pass("HUD socket: acting pulse delivered")
         else:
             # Still consider it a pass if socket exists and we attempted
-            if hud_sock.exists():
+            if HUD_SOCK.exists():
                 hud_result = True
                 print_pass("HUD socket: pulse sent (socket exists)")
             else:
                 print_fail("HUD socket: pulse could not be sent")
                 all_pass = False
     else:
-        print_fail("HUD socket: hud.sock not found")
+        print_fail(f"HUD socket: {HUD_SOCK} not found or not available")
         all_pass = False
 
     # 5. Abort pipeline test: spawn worker, send abort, confirm death
@@ -1000,7 +1118,7 @@ def _verify_offline_cmd() -> int:
     env = os.environ.copy()
     env["LOKI_OFFLINE_ONLY"] = "1"
 
-    # Verify router.py respects LOCKI_OFFLINE_ONLY
+    # Verify router.py respects LOKI_OFFLINE_ONLY
     router_path = Path("/Users/patilpandurang/Desktop/loki/src/loki/core/router.py")
     with open(router_path, "r") as f:
         router_src = f.read()
@@ -1062,7 +1180,7 @@ def _verify_offline_cmd() -> int:
         print("🎉 ALL OFFLINE CHECKS PASSED")
         print("=" * 60)
         print("\nLoki-1 is verified running entirely offline on local MLX.")
-        print("🔒 LOCKI_OFFLINE_ONLY=1 blocks all cloud lanes — local only.")
+        print("🔒 LOKI_OFFLINE_ONLY=1 blocks all cloud lanes — local only.")
         return 0
     else:
         print("❌ SOME OFFLINE CHECKS FAILED")

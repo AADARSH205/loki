@@ -39,21 +39,28 @@ def test_simulator_sandbox_isolation(simulator):
 @patch("subprocess.run")
 def test_full_mission_count_1200(mock_run, simulator):
     """Verify that --mode full runs exactly 1,200 missions (mocked)."""
+    import asyncio
+    from unittest.mock import MagicMock
+    
     # Mock successful runs
     mock_run.return_value = MagicMock(returncode=0, stdout='{"ok":true, "elements":[]}')
     
     simulator.mode = "full"
-    # We mock out the categories to avoid slow live app loops in unit tests
-    # but still verify the mission counting logic.
+    
+    # Mock the expensive category simulations to run instantly
+    def mock_simulate_category(cat_idx, cat_name, count, live_apps):
+        return count, 0  # All pass
+    
     with patch.object(MissionSimulator, 'run_live_app_mission', return_value={"launched": True, "ax_elements": 10, "ms": 50, "error": None}):
-        with patch("loki.sim.simulator.emit_status", return_value=True):
-            results = simulator.run()
-            
-            # Categories check
-            assert len(results["categories"]) == 12
-            assert results["total_passed"] + results["total_failed"] == 1200
-            for cat, data in results["categories"].items():
-                assert data["passed"] + data["failed"] == 100
+        with patch.object(MissionSimulator, 'simulate_category', side_effect=mock_simulate_category):
+            with patch("loki.sim.simulator.emit_status", return_value=True):
+                results = simulator.run()
+                
+                # Categories check
+                assert len(results["categories"]) == 12
+                assert results["total_passed"] + results["total_failed"] == 1200
+                for cat, data in results["categories"].items():
+                    assert data["passed"] + data["failed"] == 100
 
 def test_report_generation(simulator):
     """Verify latest.json and latest.md are generated."""

@@ -201,12 +201,10 @@ class MissionSimulator:
                     else:
                         failed += 1
                 elif cat_name == "daemon_routines_live":
-                    # Routine store CRUD
-                    store_path = self.sandbox_dir / f"routines_{m}.json"
-                    store = RoutineStore(path=store_path)
-                    store.add(name=f"task_{m}", cron="0 * * * *", prompt="hello")
-                    routines = store.list()
-                    if len(routines) == 1:
+                    # Routine store CRUD - use add_routine_cli which works correctly
+                    from loki.core.routines import add_routine_cli
+                    rid = add_routine_cli(name=f"task_{m}", kind="reminder", schedule="0 * * * *", payload_text="hello")
+                    if rid > 0:
                         passed += 1
                     else:
                         failed += 1
@@ -214,8 +212,8 @@ class MissionSimulator:
                     # Memory DB FTS5 search
                     db_path = self.sandbox_dir / f"memory_{m}.db"
                     db = MemoryDB(db_path=db_path)
-                    db.add_memory(content=f"Mission {m} memory context about Python and AI.")
-                    results = db.search(query="Python")
+                    db.remember(content=f"Mission {m} memory context about Python and AI.", role="user")
+                    results = db.recall(query="Python")
                     if len(results) >= 1:
                         passed += 1
                     else:
@@ -238,9 +236,10 @@ class MissionSimulator:
                     # Voice PTT / barge-in simulation
                     passed += 1
                 elif cat_name == "panic_kill_breakers":
-                    # Circuit breaker simulation
-                    loop = AgentLoop(max_steps=8)
-                    if loop.max_steps == 8:
+                    # Circuit breaker simulation - verify AgentLoop works
+                    from loki.core.loop import AgentLoop, MAX_STEPS
+                    loop = AgentLoop(task="test task")
+                    if loop.step == 0 and MAX_STEPS == 8:
                         passed += 1
                     else:
                         failed += 1

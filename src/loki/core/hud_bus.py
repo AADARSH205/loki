@@ -106,6 +106,64 @@ class HUDBus:
         """
         return self.emit({"type": "abort"})
 
+    def emit_approval_request(self, req_id: str, command: str, reason: str) -> bool:
+        """Emit an approval request to Loki.app's HUD.
+
+        Sends a non-blocking approval request that Loki.app surfaces to the user.
+        The user can reply via the HUD, and the daemon will receive an
+        ``approval_response`` message.
+
+        Parameters
+        ----------
+        req_id:
+            Unique request identifier for correlating the reply.
+        command:
+            The command / text being approved.
+        reason:
+            Human-readable reason for the approval request.
+
+        Returns
+        -------
+        bool
+            ``True`` if the request was sent (socket available), ``False``
+            silently no-op if the socket is unavailable.
+        """
+        payload = {
+            "type": "approval_request",
+            "req_id": req_id,
+            "command": command,
+            "reason": reason,
+        }
+        return self.emit(payload)
+
+    def emit_reply(self, req_id: str, approved: bool, reply_text: str = "") -> bool:
+        """Emit a reply to a prior approval request.
+
+        Sends the user's approval decision back to Loki.app via the HUD bus.
+
+        Parameters
+        ----------
+        req_id:
+            The request identifier to reply to.
+        approved:
+            ``True`` if approved, ``False`` if denied/rejected.
+        reply_text:
+            Optional additional text / comment from the user.
+
+        Returns
+        -------
+        bool
+            ``True`` if the reply was sent, ``False`` silently no-op if the
+            socket is unavailable.
+        """
+        payload = {
+            "type": "approval_response",
+            "req_id": req_id,
+            "approved": approved,
+            "reply_text": reply_text,
+        }
+        return self.emit(payload)
+
     def start(self) -> None:
         """No-op for compatibility; the bus starts automatically on first emit.
 

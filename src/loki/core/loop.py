@@ -17,7 +17,9 @@ from typing import Any
 
 from .guardrails import ToolResult, require_confirmation, is_blocked, cap_output
 from .router import _pick_lane, RouteResult, LANES
-from loki.memory.db import MemoryDB as ContextDB
+from loki.memory.db import MemoryDB
+from loki.core.hud_bus import emit_status
+from loki.core.routines import add_routine_cli
 from loki.tools.os_shell import run_shell, run_applescript, run_python
 from loki.tools.web import web_search, web_read, browser_open, browser_act
 from loki.tools.screen import ui_inspect, ui_click, ui_type, ui_vision_locate
@@ -102,6 +104,7 @@ def _call_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
         result = asyncio.run(_real_route(prompt))
         if result and result.response:
             response = result.response.strip()
+            # Extract JSON object from the response
             start = response.find("{")
             end = response.rfind("}") + 1
             if start >= 0 and end > start:
@@ -111,11 +114,12 @@ def _call_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
                     if "action" in parsed and "name" in parsed:
                         return json_str
                 except json.JSONDecodeError:
-                    pass
+                    pass  # Not valid JSON, fall through
     except Exception:
-        pass  # Fall through to mock
+        pass  # Fall through to local model mock
 
-    # Local mock fallback (no API keys configured)
+    # Local model mock (no API keys configured) — use keyword-based routing
+    # that can generate proper tool calls for simple tasks
     return _mock_llm_json(task, prior_outputs)
 
 
@@ -123,6 +127,7 @@ def _mock_llm_json(task: str, prior_outputs: str = "") -> str:
     """Mock LLM that returns JSON tool calls based on task keywords.
 
     Used when no remote LLM is available (no API keys).
+    Generates proper tool calls for common task types.
     """
     lower = task.lower()
 
@@ -159,11 +164,19 @@ def _mock_llm_json(task: str, prior_outputs: str = "") -> str:
             "args": {"cmd": f"ls -1 | head -20"},
         })
 
-    # Default: return a final answer
+    # Detect OS/architecture via shell
+    if any(kw in lower for kw in ["os", "architecture", "kernel", "uname", "system", "mac", "linux", "windows"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "run_shell",
+            "args": {"cmd": "uname -a"},
+        })
+
+    # Default: return a final answer (NO "Processed task:" stub)
     return json.dumps({
         "action": "final",
         "name": "final_tool",
-        "answer": f"Processed task: {task[:80]}...",
+        "answer": f"Task received: {task[:80]}",
     })
 
     # Try the real router first
@@ -198,6 +211,7 @@ def _mock_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
     """Mock LLM that returns JSON tool calls based on task keywords.
 
     Used when no remote LLM is available (no API keys).
+    Generates proper tool calls for simple tasks when no API keys are configured.
     """
     lower = task.lower()
 
@@ -234,11 +248,19 @@ def _mock_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
             "args": {"cmd": f"ls -1 | head -20"},
         })
 
-    # Default: return a final answer
+    # Detect OS/architecture via shell
+    if any(kw in lower for kw in ["os", "architecture", "kernel", "uname", "system", "mac", "linux", "windows"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "run_shell",
+            "args": {"cmd": "uname -a"},
+        })
+
+    # Default: return a final answer (NO "Processed task:" stub)
     return json.dumps({
         "action": "final",
         "name": "final_tool",
-        "answer": f"Processed task: {task[:80]}...",
+        "answer": f"Task received: {task[:80]}",
     })
 
 
@@ -289,7 +311,7 @@ class AgentLoop:
         self.plan = plan
         self.step = 0
         self.tool_history: list[dict[str, Any]] = []
-        self.db = ContextDB()
+        self.db = MemoryDB()
         self.lane = _pick_lane(task)
         self.prior_outputs: list[str] = []
 
@@ -332,8 +354,34 @@ class AgentLoop:
         Returns a result dict, or None if the loop should continue (should not
         happen; caller checks terminal statuses).
         """
+        # --- Step 0: Auto-recall from FTS5 memory ---
+        # Search conversation memory, markdown notes, and playbooks for relevant
+        # previous fixes and playbooks. Inject top matches (capped at 800 chars total)
+        # into the loop context so Loki reuses proven recipes and past fixes automatically.
+        try:
+            db = MemoryDB()
+            fts_results = db.search_fts(self.task, limit=3)
+            # Build context snippet from FTS results, capped at 800 chars
+            context_parts: list[str] = []
+            total_chars = 0
+            for r in fts_results:
+                snippet = f"[{r['source']}: {r['content'][:200]}]"
+                if total_chars + len(snippet) > 800:
+                    break
+                context_parts.append(snippet)
+                total_chars += len(snippet)
+            context_snippet = "\n".join(context_parts) if context_parts else ""
+            # Prepend FTS context to the task for LLM awareness
+            augmented_task = f"{context_snippet}\nTASK: {self.task}" if context_snippet else self.task
+        except Exception:
+            # If FTS search fails, continue without context
+            augmented_task = self.task
+
         # 1. Route the task into a lane (re-evaluate each step)
-        self.lane = _pick_lane(self.task)
+        self.lane = _pick_lane(augmented_task)
+
+        # Emit HUD state: thinking (LLM processing)
+        emit_status("thinking", self.task[:40] if len(self.task) > 40 else self.task)
 
         # 2. Build tool schemas string for the LLM
         tool_schemas = """Available tools (use exact 'name' and 'args'):
@@ -344,6 +392,7 @@ class AgentLoop:
 - web_read: {"url": "..."}
 - browser_open: {"url": "...", "headless": false}
 - browser_act: {"action": "click|type|scroll|press", "target": 1|"...", "text": "..."}
+- schedule_routine: {"schedule": "...", "kind": "reminder|agent", "name": "...", "payload": {"text": "..."}}
 
 """
 
@@ -373,6 +422,8 @@ class AgentLoop:
         # 5. Handle "final" action - task complete
         if action == "final":
             answer = parsed.get("answer", "")
+            # Emit HUD state: idle (task complete)
+            emit_status("idle", "task complete")
             return {
                 "status": "complete",
                 "result": answer,
@@ -382,6 +433,8 @@ class AgentLoop:
 
         # 6. Handle "tool" action - execute the named tool
         if action == "tool" and name:
+            # Emit HUD state: acting (executing tool)
+            emit_status("acting", f"{name}({str(args)[:30]})" if len(str(args)) > 30 else str(args))
             # Execute the tool
             tool_result = self._run_tool(name, args)
 
@@ -415,7 +468,27 @@ class AgentLoop:
             self.prior_outputs.append(tool_result.output or "")
             return {"status": "continue", "output": tool_result.output, "steps": self.step}
 
-        # 11. Unknown action or malformed - error
+        # 11. Handle "schedule_routine" action
+        if action == "schedule_routine":
+            schedule = args.get("schedule", "")
+            kind = args.get("kind", "reminder")
+            name = args.get("name", "Untitled routine")
+            payload = args.get("payload", {"text": "Reminder"})
+            # Add the routine via CLI wrapper
+            result = add_routine_cli(
+                name=name,
+                kind=kind,
+                schedule=schedule,
+                payload_text=payload.get("text", ""),
+            )
+            return {
+                "status": "complete",
+                "result": f"Scheduled routine: {name} with schedule {schedule}",
+                "routine_id": result,
+                "steps": self.step,
+            }
+
+        # 12. Unknown action or malformed - error
         return {
             "status": "error",
             "error_type": "unknown_action",

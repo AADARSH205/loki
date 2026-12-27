@@ -54,7 +54,7 @@ guard args.count > 1 else {
 let command = args[1]
 
 switch command {
-case "check":
+case "check", "--check":
     let trusted = checkTrusted()
     print("{\"ok\": true, \"trusted\": \(trusted)}")
     
@@ -63,13 +63,36 @@ case "tree":
         print("{\"ok\": false, \"error_type\": \"permission_denied\", \"fix_hint\": \"Enable Terminal in System Settings > Privacy & Security > Accessibility\"}")
         exit(1)
     }
-    print("{\"ok\": true, \"elements\": []}")
+    // Get role and title from the frontmost element
+    var role: String? = nil
+    var title: String? = nil
+    let roleAttr = "AXRole" as CFString
+    role = axString(element: elem, roleAttr)
+    let titleAttr = "AXTitle" as CFString
+    title = axString(element: elem, titleAttr)
+    // Build JSON output manually to avoid string interpolation issues
+    let roleSafe = role != nil ? role!.replacingOccurrences(of: "\"", with: "\\\"") : ""
+    let titleSafe = title != nil ? title!.replacingOccurrences(of: "\"", with: "\\\"") : ""
+    print("{\"ok\": true, \"elements\": [{\"role\": \"\(roleSafe)\", \"title\": \"\(titleSafe)\" }]}")
     
 case "click":
-    let xIdx = args.firstIndex(of: "--x") ?? args.count - 1
-    let yIdx = args.firstIndex(of: "--y") ?? args.count - 1
-    let x = Int32(Int(args[min(xIdx + 1, args.count - 1)] ?? "0") ?? 0)
-    let y = Int32(Int(args[min(yIdx + 1, args.count - 1)] ?? "0") ?? 0)
+    // Find --x and --y flags; default to 0 if not present
+    let x: Int32 = {
+        if let idx = args.firstIndex(of: "--x"),
+           idx + 1 < args.count,
+           let v = Int32(args[idx + 1]) {
+            return v
+        }
+        return 0
+    }()
+    let y: Int32 = {
+        if let idx = args.firstIndex(of: "--y"),
+           idx + 1 < args.count,
+           let v = Int32(args[idx + 1]) {
+            return v
+        }
+        return 0
+    }()
     clickAt(x, y)
     
 case "type":

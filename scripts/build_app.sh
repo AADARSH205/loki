@@ -1,26 +1,30 @@
 #!/bin/bash
+# Build script for Loki HUD app and all components
+# Compiles Swift files, assembles dist/Loki.app bundle, signs if possible
+# Usage: ./scripts/build_app.sh
+
 set -e
 
 LOKI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SWIFT_DIR="$LOKI_DIR/swift"
 BIN_DIR="$LOKI_DIR/bin"
-DIST_DIR="$LOKI_DIR/dist"
 
+# ── Create output directories ─────────────────────────────────────────────
 mkdir -p "$BIN_DIR"
-mkdir -p "$DIST_DIR/Contents/MacOS"
-mkdir -p "$DIST_DIR/Contents/Resources"
 
-# 1. Build loki-ax
+# ── 1. Build loki-ax (existing) ──────────────────────────────────────────
 echo "🔨 Building loki-ax..."
 SWIFT_AX_FILE="$SWIFT_DIR/loki_ax.swift"
 if [ -f "$SWIFT_AX_FILE" ]; then
-    swiftc -O "$SWIFT_AX_FILE" -o "$BIN_DIR/loki-ax" -framework ApplicationServices -framework AppKit
+    swiftc -O "$SWIFT_AX_FILE" -o "$BIN_DIR/loki-ax" \
+        -framework ApplicationServices \
+        -framework AppKit
     echo "   ✅ loki-ax built"
 else
     echo "   ⚠️  loki_ax.swift not found, skipping"
 fi
 
-# 2. Build loki-kill
+# ── 2. Build loki-kill (existing) ────────────────────────────────────────
 echo "🔨 Building loki-kill..."
 SWIFT_KILL_FILE="$SWIFT_DIR/loki_kill.swift"
 if [ -f "$SWIFT_KILL_FILE" ]; then
@@ -30,176 +34,79 @@ else
     echo "   ⚠️  loki_kill.swift not found, skipping"
 fi
 
-# 3. Build loki-hud
-echo "🔨 Building Loki HUD..."
+# ── 3. Build Loki HUD app bundle at dist/Loki.app ───────────────────────
+echo "🔨 Building Loki HUD app bundle..."
 SWIFT_HUD_FILE="$SWIFT_DIR/LokiApp/main.swift"
+
 if [ -f "$SWIFT_HUD_FILE" ]; then
-    echo "   🔧 Compiling SwiftUI HUD..."
-    swiftc -c -O -parse-as-library "$SWIFT_HUD_FILE" -o "$DIST_DIR/main_lib.o" -framework Cocoa -framework Foundation -framework SwiftUI
+    APP_BUNDLE="$LOKI_DIR/dist/Loki.app"
 
-    # Write loki_entry.m with full AppDelegate + HUD socket server
-    cat > "$DIST_DIR/loki_entry.m" << "ENTRYM"
-#import <Cocoa/Cocoa.h>
+    # Remove any existing bundle
+    rm -rf "$APP_BUNDLE"
 
-@interface AppDelegate : NSObject <NSApplicationDelegate>
-@end
+    # Create bundle structure
+    mkdir -p "$APP_BUNDLE/Contents/MacOS"
+    mkdir -p "$APP_BUNDLE/Contents/Resources"
 
-@implementation AppDelegate {
-    NSString *_hudSockPath;
-    int _hudSocketFd;
-}
+    # Compile main.swift directly into the bundle executable
+    # main.swift ends with top-level AppKit boot code (NSApplication.run)
+    # so Swift treats it as the implicit entry point — no @main needed.
+    echo "   🔧 Compiling Swift HUD app..."
+    swiftc -O "$SWIFT_HUD_FILE" \
+        -o "$APP_BUNDLE/Contents/MacOS/Loki" \
+        -framework Cocoa -framework Foundation
+    echo "   ✅ Loki binary built: $APP_BUNDLE/Contents/MacOS/Loki"
 
-- (void)setupHUDSocket {
-    _hudSockPath = [NSHomeDirectory() stringByAppendingPathComponent:@".loki"];
-    _hudSockPath = [_hudSockPath stringByAppendingPathComponent:@"hud.sock"];
-    NSString *sockPath = _hudSockPath;
-    // Use system mkdir for directory creation (avoids SDK method issues)
-    NSString *sockDir = [sockPath stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:sockDir withIntermediateDirectories:YES attributes:nil error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:sockPath error:nil];
+    # Copy AX and kill binaries into the bundle
+    if [ -f "$BIN_DIR/loki-ax" ]; then
+        cp "$BIN_DIR/loki-ax" "$APP_BUNDLE/Contents/MacOS/loki-ax"
+        chmod +x "$APP_BUNDLE/Contents/MacOS/loki-ax"
+    fi
+    if [ -f "$BIN_DIR/loki-kill" ]; then
+        cp "$BIN_DIR/loki-kill" "$APP_BUNDLE/Contents/MacOS/loki-kill"
+        chmod +x "$APP_BUNDLE/Contents/MacOS/loki-kill"
+    fi
 
-    // Create AF_UNIX SOCK_STREAM socket
-    _hudSocketFd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (_hudSocketFd >= 0) {
-        struct sockaddr_un sockAddr;
-        memset(&sockAddr, 0, sizeof(sockAddr));
-        sockAddr.sun_family = AF_UNIX;
-        const char *pathUTF8 = [_hudSockPath UTF8String];
-        strncpy(sockAddr.sun_path, pathUTF8, sizeof(sockAddr.sun_path) - 1);
-
-        if (bind(_hudSocketFd, (struct sockaddr *)&sockAddr, sizeof(sockAddr)) == 0) {
-            if (listen(_hudSocketFd, 5) == 0) {
-                // Accept loop in background queue
-                dispatch_queue_t bgQueue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-                dispatch_async(bgQueue, ^{
-                    while (1) {
-                        int clientfd = accept(_hudSocketFd, NULL, NULL);
-                        if (clientfd < 0) { continue; }
-                        char buf[4097];
-                        ssize_t n = read(clientfd, buf, 4096);
-                        if (n > 0) {
-                            buf[n] = '\0';
-                            NSLog(@"HUD received event");
-                        }
-                        close(clientfd);
-                    }
-                });
-            }
-        }
-    }
-}
-
-- (BOOL)application:(NSApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    [self setupHUDSocket];
-    // Use the .loki directory (strip the hud.sock filename) for the log path
-    NSString *logPath = [[_hudSockPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"hud.log"];
-    // Ensure the log file exists so NSFileHandle does not return nil
-    FILE *f = fopen([logPath UTF8String], "w");
-    if (f) {
-        fputs("Loki HUD application did finish launching", f);
-        fputc('\n', f);
-        fclose(f);
-    } else {
-        // Fallback: try NSFileHandle
-        [[NSFileManager defaultManager] createFileAtPath:logPath contents:[@"Loki HUD application did finish launching\n" dataUsingEncoding:NSUTF8StringEncoding] attributes:nil];
-    }
-    return YES;
-}
-
-- (void)applicationWillTerminate:(NSNotification *)note {
-    if (_hudSocketFd >= 0) {
-        close(_hudSocketFd);
-        _hudSocketFd = -1;
-    }
-    NSString *sockPath = [_hudSockPath stringByAppendingPathComponent:@"hud.sock"];
-    [[NSFileManager defaultManager] removeItemAtPath:sockPath error:nil];
-}
-
-@end
-
-int main(int argc, char *argv[]) {
-    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
-    NSApplication *app = [NSApplication sharedApplication];
-    id delegate = [[AppDelegate alloc] init];
-    [app setDelegate:delegate];
-    id <NSObject> strongRef = delegate;
-    int ret = NSApplicationMain(argc, argv);
-    [pool release];
-    return ret;
-}
-ENTRYM
-
-    # Link + compile
-    swiftc -O "$DIST_DIR/loki_entry.m" "$DIST_DIR/main_lib.o" -o "$BIN_DIR/loki-hud" -framework Cocoa -framework Foundation -framework SwiftUI
-    echo "   ✅ loki-hud binary built: $BIN_DIR/loki-hud"
-
-    # Info.plist
-    cat > "$DIST_DIR/Contents/Info.plist" << "PLISTEOF"
+    # Create Info.plist with LSUIElement=true
+    cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Loki</string>
-    <key>CFBundleVersion</key><string>0.1.0</string>
-    <key>CFBundleShortVersionString</string>0.1.0</string>
-    <key>CFBundleIdentifier</key><string>com.loki.hud</string>
-    <key>CFBundleExecutable</key><string>Loki</string>
-    <key>LSUIElement</key><true/>
-    <key>NSMicrophoneUsageDescription</key><string>Loki uses the microphone for voice input and listening.</string>
-    <key>NSAppleEventsUsageDescription</key><string>Loki uses AppleEvents for inter-process communication.</string>
+    <key>CFBundleExecutable</key>
+    <string>Loki</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.loki.hud</string>
+    <key>CFBundleName</key>
+    <string>Loki</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Loki uses AppleEvents for inter-process communication.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Loki uses the microphone for voice input and listening.</string>
 </dict>
 </plist>
-PLISTEOF
-    echo "   ✅ Info.plist created"
+EOF
+    echo "   ✅ Info.plist configured with LSUIElement=true"
 
-    # Copy executables
-    mkdir -p "$DIST_DIR/Contents/MacOS"
-    cp "$BIN_DIR/loki-ax" "$DIST_DIR/Contents/MacOS/loki-ax"
-    cp "$BIN_DIR/loki-kill" "$DIST_DIR/Contents/MacOS/loki-kill"
-    cp "$BIN_DIR/loki-hud" "$DIST_DIR/Contents/MacOS/Loki"
-    chmod +x "$DIST_DIR/Contents/MacOS/Loki" "$DIST_DIR/Contents/MacOS/loki-ax" "$DIST_DIR/Contents/MacOS/loki-kill"
-    echo "   ✅ Executables copied to bundle"
+    # Codesign ad-hoc
+    codesign --sign - --force "$APP_BUNDLE" 2>/dev/null && \
+        echo "   ✅ App bundle signed (ad-hoc)" || \
+        echo "   ⚠️  Codesign skipped (no cert available)"
+
+    echo ""
+    echo "📦 App bundle: $APP_BUNDLE"
 else
     echo "   ⚠️  swift/LokiApp/main.swift not found, skipping HUD build"
 fi
 
-# Sign the app
-echo "🔏 Signing dist/Loki.app..."
-APP_BUNDLE="$DIST_DIR/Loki.app"
-if [ -d "$DIST_DIR/Contents" ] && [ ! -d "$APP_BUNDLE/Contents" ]; then
-    mkdir -p "$APP_BUNDLE"
-    mv "$DIST_DIR/Contents" "$APP_BUNDLE/Contents"
-fi
-if [ -d "$APP_BUNDLE" ]; then
-    CERT_NAME="LokiDevCert"
-    CERT_FOUND=$(security find-identity -v -p codesigning 2>/dev/null | grep "$CERT_NAME" || true)
-    
-    if [ -n "$CERT_FOUND" ]; then
-        echo "   🔑 Signing with LokiDevCert from keychain..."
-        codesign --force --deep --sign "$CERT_NAME" "$APP_BUNDLE"
-        echo "   ✅ Signing with Keychain cert: $CERT_NAME"
-    else
-        echo "   ⚠️  LokiDevCert not found — trying ad-hoc signing..."
-        if codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null; then
-            echo "   ✅ Ad-hoc signing successful"
-        else
-            echo "   ⚠️  Ad-hoc signing failed"
-        fi
-    fi
-else
-    echo "   ⚠️  dist/Loki.app not found, skipping signing"
-fi
-
-# Gitignore
-if ! grep -q "^dist/" "$LOKI_DIR/.gitignore" 2>/dev/null; then
-    echo "dist/" >> "$LOKI_DIR/.gitignore"
-    echo "   ✅ Added dist/ to .gitignore"
-fi
-
 echo ""
 echo "🎉 Build complete!"
-echo "   bin/loki-ax    - existing AX CLI"
-echo "   bin/loki-kill  - existing kill switch"
-echo "   bin/loki-hud   - new HUD app"
-echo "   dist/Loki.app  - macOS bundle (if built)"
-echo "   To verify signing: codesign --verify --deep --strict dist/Loki.app"
+echo "   bin/loki-ax      - AX CLI"
+echo "   bin/loki-kill    - Kill switch"
+echo "   dist/Loki.app    - macOS app bundle (LSUIElement, self-signed)"

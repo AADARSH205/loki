@@ -203,7 +203,7 @@ class TestIntegration:
             assert False, "HUDBus.stop() should not raise"
 
     def test_info_plist_has_lsuielement(self):
-        """Info.plist for Loki.app should have LSUIElement=true."""
+        """Info.plist for Loki.app should have LSUIElement=true (dock app, visible in Cmd+Tab)."""
         plist_path = os.path.join(
             os.path.dirname(__file__), "..", "dist", "Loki.app", "Contents", "Info.plist"
         )
@@ -214,5 +214,5 @@ class TestIntegration:
         with open(plist_path, "rb") as f:
             plist = plistlib.load(f)
         assert plist.get("LSUIElement") == True, \
-            "Info.plist should have LSUIElement=true for dock-less app"
+            "Info.plist should have LSUIElement=true for dock app visible in Cmd+Tab"
 

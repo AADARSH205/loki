@@ -114,6 +114,44 @@ def _reset_idle_timer() -> None:
     _start_idle_timer()
 
 
+def _build_headers(endpoint: str, config: LokiConfig) -> dict:
+    """Build HTTP headers for API calls based on endpoint URL and config.
+
+    Supports Groq, Gemini, NVIDIA, and OpenRouter endpoints.
+    Returns headers dict with Authorization and Content-Type.
+    """
+    import os
+    from urllib.parse import urlparse
+
+    base = {"Content-Type": "application/json"}
+
+    # Parse the base URL from the endpoint string
+    parsed = urlparse(endpoint)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+    # Determine which API key to use based on endpoint base URL
+    if base_url.startswith("https://api.groq.com"):
+        key = os.environ.get("GROQ_API_KEY") or config.groq_api_key.get_secret_value()
+        if key:
+            base["Authorization"] = f"Bearer {key}"
+    elif base_url.startswith("https://generativelanguage.googleapis.com") or \
+         base_url.startswith("https://api.google.com"):
+        key = os.environ.get("GEMINI_API_KEY") or config.gemini_api_key.get_secret_value()
+        if key:
+            base["Authorization"] = f"Bearer {key}"
+    elif base_url.startswith("https://api.nvidia.com") or \
+         base_url.startswith("https://ai.nvidia.com"):
+        key = os.environ.get("NVIDIA_API_KEY") or config.nvidia_api_key.get_secret_value()
+        if key:
+            base["Authorization"] = f"Bearer {key}"
+    elif base_url.startswith("https://openrouter.ai/api/v1"):
+        key = os.environ.get("OPENROUTER_API_KEY") or config.openrouter_api_key.get_secret_value()
+        if key:
+            base["Authorization"] = f"Bearer {key}"
+
+    return base
+
+
 # Global MLX model reference (lazy-loaded)
 _mlx_model_ref: Any = None
 
@@ -132,10 +170,10 @@ class Lane(BaseModel):
 # Check if local MLX model is available at module load time
 _LOCAL_MLX_AVAILABLE = _mlx_model_available()
 
-# Environment variable: LOCKI_OFFLINE_ONLY=1 forces all routes to private_offline
+# Environment variable: LOKI_OFFLINE_ONLY=1 forces all routes to private_offline
 # This blocks cloud lanes (Groq, Gemini, NVIDIA, OpenRouter) and routes strictly
 # to local MLX model for zero-friction offline operation on M5.
-_LOCKI_OFFLINE_ONLY = os.environ.get("LOCKI_OFFLINE_ONLY", "0") == "1"
+_LOKI_OFFLINE_ONLY = os.environ.get("LOKI_OFFLINE_ONLY", "0") == "1"
 
 if _LOCAL_MLX_AVAILABLE:
     # private_offline jumps to priority 1 when local MLX is available

@@ -4,7 +4,13 @@
 - 1,500-character output cap: truncate + save full text to ~/.loki/tmp/out_<id>.txt
 - require_confirmation() gate: blocks sudo, rm -rf, mkfs, dd, killall,
   and anything touching ~/.loki/.env or SSH/keychain secrets.
+- approval flow from HUD source with configurable timeout, auto-deny on
+  timeout/abort; TTY [y/N] prompts unchanged.
 """
+
+import asyncio
+import json
+import os
 
 import hashlib
 import json
@@ -99,6 +105,118 @@ def require_confirmation(command: str, args: list[str]) -> bool:
     return response in ("y", "yes")
 
 
+# ── HUD approval flow ────────────────────────────────────────────────────────
+# Non-TTY (e.g. HUD socket) defaults to deny after a configurable timeout.
+# TTY prompts [y/N] are entirely handled by require_confirmation() and are
+# left completely unchanged.
+
+# Default timeout for wait_for_approval when source is "hud" (human has time to respond)
+HUD_APPROVAL_TIMEOUT_SEC = 60.0  # 60 seconds for live HUD approvals
+
+# Short timeout used by test suite (explicit override)
+TEST_APPROVAL_TIMEOUT_SEC = 0.15
+
+_approval_waiters: dict[str, asyncio.Future] = {}  # req_id -> Future
+
+
+def require_confirmation(command: str, args: list[str]) -> bool:
+    """Ask the user for explicit [y/N] approval before running a blocked command.
+
+    Returns True if the user confirms, False otherwise.
+    Non‑TTY environments default to deny.
+    """
+    cmd_display = f"{command} {' '.join(args)}"
+    # For non-interactive environments, deny by default
+    if not os.isatty(1):
+        return False
+
+    prompt = f"⚠️  approve: {cmd_display} [y/N]: "
+    try:
+        response = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return response in ("y", "yes")
+
+
+async def wait_for_approval(req_id: str, timeout: float = HUD_APPROVAL_TIMEOUT_SEC) -> bool:
+    """Wait for an approval response for *req_id* with a timeout.
+
+    Used by the HUD approval flow.  Non‑TTY defaults to deny after *timeout*
+    seconds.  TTY callers should use ``require_confirmation()`` instead.
+
+    Parameters
+    ----------
+    req_id:
+        The request identifier to wait for.
+    timeout:
+        Maximum seconds to wait before auto‑denying.
+
+    Returns
+    -------
+    bool
+        ``True`` if approved, ``False`` if denied (including timeout).
+    """
+    # If we already have a result signalled, return it
+    if req_id in _approval_waiters:
+        future = _approval_waiters[req_id]
+        if future.done():
+            result = future.result()
+            # Clean up
+            del _approval_waiters[req_id]
+            return result
+
+    # Create a new future for this request
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future = loop.create_future()
+    _approval_waiters[req_id] = future
+
+    # Set up a timeout that auto-denies
+    async def _timeout_handler():
+        await asyncio.sleep(timeout)
+        if not future.done():
+            # Auto-deny on timeout
+            future.set_result(False)
+            # Clean up
+            if req_id in _approval_waiters:
+                del _approval_waiters[req_id]
+
+    loop.create_task(_timeout_handler())
+
+    # Wait for the result (blocking with timeout)
+    try:
+        result = await asyncio.wait_for(future, timeout=timeout)
+        return result
+    except asyncio.TimeoutError:
+        # Already handled by _timeout_handler, but just in case
+        if not future.done():
+            future.set_result(False)
+        if req_id in _approval_waiters:
+            del _approval_waiters[req_id]
+        return False
+
+
+_approval_pending: dict[str, bool] = {}
+
+
+def record_approval_result(req_id: str, approved: bool) -> None:
+    """Record the result of an approval request (called by daemon/HUD)."""
+    _approval_pending[req_id] = approved
+    # Resolve any waiting future
+    if req_id in _approval_waiters:
+        future = _approval_waiters[req_id]
+        if not future.done():
+            future.set_result(approved)
+            # Clean up
+            del _approval_waiters[req_id]
+
+
+def clear_approval_result(req_id: str) -> None:
+    """Clear a recorded approval result."""
+    _approval_pending.pop(req_id, None)
+    if req_id in _approval_waiters:
+        del _approval_waiters[req_id]
+
+
 _guard_max_repeats = 2
 _guard_state: dict[str, int] = {}  # hash -> step count
 
@@ -125,6 +243,8 @@ def _check_noop(tool_name: str, args: dict[str, Any], output: str) -> bool:
 
 def is_blocked(command: str, args: list[str]) -> bool:
     """Check if a command touches a blocked category or path."""
+    if not command:
+        return False
     cmd_lower = command.lower().split()[0]
 
     # Check blocked command names

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import threading
 import time
@@ -8,6 +9,7 @@ from typing import Optional
 
 import sounddevice as sd
 import numpy as np
+from loki.core.hud_bus import emit_status
 
 # ── States ────────────────────────────────────────────────────────────
 
@@ -38,11 +40,13 @@ class VoiceSession:
     def start(self) -> None:
         """Start the voice session (initialize monitoring/state)."""
         self.abort_event.clear()
+        emit_status("listening", "voice listening")
         self.set_state(VoiceSessionState.LISTENING)
 
     def stop(self) -> None:
         """Stop the voice session."""
         self.abort_event.clear()
+        emit_status("idle", "voice idle")
         self.set_state(VoiceSessionState.IDLE)
 
     # ── Sentence splitting & streaming ───────────────────────────────
@@ -83,6 +87,7 @@ class VoiceSession:
         self.sentence_queue = sentences
         self.current_sentence_idx = 0
         self.abort_event.clear()
+        emit_status("speaking", "voice speaking")
         self.set_state(VoiceSessionState.SPEAKING)
 
         # Start first sentence immediately
@@ -113,7 +118,7 @@ class VoiceSession:
             self._play_next_sentence()
 
     def _play_sentence(self, sentence: str) -> None:
-        """Play a single sentence using subprocess say."""
+        """Play a single sentence using subprocess say, with abort monitoring."""
         try:
             subprocess.run(
                 ["say", sentence],
@@ -121,7 +126,13 @@ class VoiceSession:
                 capture_output=True,
                 timeout=5,
             )
-        except (subprocess.TimeoutExpired, FileNotFoundError):
+        except subprocess.TimeoutExpired:
+            # Timeout occurred - check abort
+            if self.abort_event.is_set():
+                self._stop_audio()
+                self.set_state(VoiceSessionState.IDLE)
+            return
+        except FileNotFoundError:
             pass
 
         # Check abort_event after each sentence

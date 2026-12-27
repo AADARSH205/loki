@@ -1,5 +1,6 @@
 pyproject.toml
 src/loki/__init__.py
+src/loki/__main__.py
 src/loki/cli.py
 src/loki/config.py
 src/loki/doctor.py
@@ -15,8 +16,11 @@ src/loki/context/learn.py
 src/loki/core/__init__.py
 src/loki/core/daemon.py
 src/loki/core/guardrails.py
+src/loki/core/hud_bus.py
 src/loki/core/loop.py
 src/loki/core/router.py
+src/loki/core/routines.py
+src/loki/evals/suite.py
 src/loki/memory/__init__.py
 src/loki/memory/db.py
 src/loki/skills/__init__.py
@@ -30,6 +34,7 @@ src/loki/tools/builder.py
 src/loki/tools/os_shell.py
 src/loki/tools/screen.py
 src/loki/tools/web.py
+src/loki/training/harvester.py
 src/loki/voice/__init__.py
 src/loki/voice/engine.py
 src/loki/voice/stt.py
@@ -41,9 +46,16 @@ src/loki/watchers/gate.py
 src/loki/watchers/monitors.py
 tests/test_basic.py
 tests/test_builder_layer4.py
+tests/test_daily_driver_backend.py
+tests/test_fts5_memory.py
+tests/test_hud_and_app.py
 tests/test_loop_and_layer0.py
+tests/test_phase11_live.py
+tests/test_phase12_loki1.py
 tests/test_router.py
 tests/test_screen_layer23.py
+tests/test_torture_regression.py
+tests/test_training_and_evals.py
 tests/test_voice_bargein.py
 tests/test_watchers_and_kill.py
 tests/test_web_layer1.py

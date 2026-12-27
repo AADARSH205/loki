@@ -2,7 +2,7 @@
 
 Verifies:
   1. training/loki1_kaggle.ipynb is valid JSON with all 5 cells
-  2. LOCKI_OFFLINE_ONLY=1 hard-blocks all cloud lanes in router.py
+  2. LOKI_OFFLINE_ONLY=1 hard-blocks all cloud lanes in router.py
   3. loki verify-offline exits cleanly with guidance when model absent,
      and passes with a mocked local MLX backend
   4. scripts/import_loki1.sh passes bash -n syntax check
@@ -79,30 +79,30 @@ class TestNotebookStructure:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Test Group 2: LOCKI_OFFLINE_ONLY blocks cloud lanes
+# Test Group 2: LOKI_OFFLINE_ONLY blocks cloud lanes
 # ──────────────────────────────────────────────────────────────────────
 
 class TestOfflineBlockade:
-    """Verify LOCKI_OFFLINE_ONLY=1 blocks cloud lanes in router.py."""
+    """Verify LOKI_OFFLINE_ONLY=1 blocks cloud lanes in router.py."""
 
     def test_offline_env_var_exists_in_doc(self):
-        """HECK: LOCKI_OFFLINE_ONLY should be referenced in router.py docs."""
+        """HECK: LOKI_OFFLINE_ONLY should be referenced in router.py docs."""
         router_path = Path("/Users/patilpandurang/Desktop/loki/src/loki/core/router.py")
         assert router_path.exists()
         with open(router_path, "r") as f:
             src = f.read()
-        # The router should reference LOCKI_OFFLINE_ONLY or private_offline
-        assert "private_offline" in src or "LOCKI_OFFLINE_ONLY" in src, (
-            "router.py should reference private_offline or LOCKI_OFFLINE_ONLY"
+        # The router should reference LOKI_OFFLINE_ONLY or private_offline
+        assert "private_offline" in src or "LOKI_OFFLINE_ONLY" in src, (
+            "router.py should reference private_offline or LOKI_OFFLINE_ONLY"
         )
 
     def test_router_contains_offline_reference(self):
-        """router.py should explicitly reference LOCKI_OFFLINE_ONLY."""
+        """router.py should explicitly reference LOKI_OFFLINE_ONLY."""
         router_path = Path("/Users/patilpandurang/Desktop/loki/src/loki/core/router.py")
         with open(router_path, "r") as f:
             src = f.read()
-        assert "LOCKI_OFFLINE_ONLY" in src, (
-            "router.py must contain LOCKI_OFFLINE_ONLY to block cloud lanes"
+        assert "LOKI_OFFLINE_ONLY" in src, (
+            "router.py must contain LOKI_OFFLINE_ONLY to block cloud lanes"
         )
 
 

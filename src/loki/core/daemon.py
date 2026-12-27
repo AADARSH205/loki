@@ -72,6 +72,7 @@ class Daemon:
         self._abort_event = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._worker_pid: int | None = None
+        self._routine_ticker_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -100,9 +101,13 @@ class Daemon:
         logger.info("Loki daemon listening on %s", self.socket_path)
         # Ensure permissions are restrictive
         self.socket_path.chmod(0o700)
+        # Start the 15-second routine ticker after server is up
+        self._start_routine_ticker()
 
     async def stop(self) -> None:
         """Gracefully stop the daemon."""
+        # Stop the routine ticker first
+        self._stop_routine_ticker()
         if self._server:
             self._server.close()
             await self._server.wait_closed()
@@ -116,6 +121,53 @@ class Daemon:
             await asyncio.Future()  # run forever
         except asyncio.CancelledError:
             pass
+
+    # ------------------------------------------------------------------
+    # Routine execution: run a single task through the agent loop
+    # ------------------------------------------------------------------
+
+    async def _process_run_task(self, task_text: str, context: dict, writer: asyncio.StreamWriter) -> None:
+        """Process a run_task message by executing the task through the agent loop."""
+        from loki.core.loop import AgentLoop
+
+        loop = AgentLoop(task=task_text, plan=False)
+        result = loop.run()
+
+        result_text = result.get("result", f"Agent loop completed in {result.get('steps', 0)} steps")
+        status = result.get("status", "unknown")
+
+        # Send back a status update with the result
+        payload = json.dumps({"type": "task_result", "status": status, "result": result_text})
+        writer.write((payload + "\n").encode())
+        await writer.drain()
+
+    async def _process_approval_response(self, req_id: str, approved: bool, reply_text: str, writer: asyncio.StreamWriter) -> None:
+        """Process an approval_response message from the HUD."""
+        logger.info(f"Approval response received: req_id={req_id}, approved={approved}")
+
+        # Forward the approval to the routines system for handling
+        from loki.core.routines import RoutineStore
+
+        # Find any routine waiting on this approval request
+        # and mark it accordingly
+        RoutineStore.mark_run(int(req_id) if req_id.isdigit() else 0, "approved" if approved else "denied", reply_text or "")
+
+        # Send acknowledgment back
+        payload = json.dumps({"type": "approval_ack", "req_id": req_id, "processed": True})
+        writer.write((payload + "\n").encode())
+        await writer.drain()
+
+    async def _process_ptt_start(self, writer: asyncio.StreamWriter) -> None:
+        """Handle push-to-talk start."""
+        logger.info("Push-to-talk start")
+        self._state = "Listening"
+        await self._broadcast_status(writer)
+
+    async def _process_ptt_stop(self, writer: asyncio.StreamWriter) -> None:
+        """Handle push-to-talk stop."""
+        logger.info("Push-to-talk stop")
+        self._state = "Thinking"
+        await self._broadcast_status(writer)
 
     # ------------------------------------------------------------------
     # Client handling
@@ -158,6 +210,23 @@ class Daemon:
                 elif msg_type == "status":
                     # Echo back current state? Optional.
                     pass
+                elif msg_type == "run_task":
+                    # Handle run_task message from HUD or agent
+                    task_text = msg.get("text", "")
+                    context = msg.get("context", {})
+                    await self._process_run_task(task_text, context, writer)
+                elif msg_type == "approval_response":
+                    # Handle approval response from HUD
+                    req_id = msg.get("req_id", "")
+                    approved = msg.get("approved", False)
+                    reply_text = msg.get("reply_text", "")
+                    await self._process_approval_response(req_id, approved, reply_text, writer)
+                elif msg_type == "ptt_start":
+                    # Handle push-to-talk start
+                    await self._process_ptt_start(writer)
+                elif msg_type == "ptt_stop":
+                    # Handle push-to-talk stop
+                    await self._process_ptt_stop(writer)
                 else:
                     logger.warning("Unknown message type: %s", msg_type)
                     writer.write(json.dumps({"type": "status", "state": "error", "label": "unknown type"}).encode() + b"\n")
@@ -211,6 +280,36 @@ class Daemon:
         writer.write((payload + "\n").encode())
         await writer.drain()
 
+    def _start_routine_ticker(self) -> None:
+        """Start a 15-second background ticker that calls run_due_routines()."""
+
+        async def _tick():
+            while True:
+                try:
+                    await asyncio.sleep(15)
+                    # Run due routines in a thread so we don't block the event loop
+                    loop = asyncio.get_running_loop()
+                    # We import here to avoid circular imports
+                    from loki.core.routines import run_due_routines as _run_routines
+
+                    # Execute synchronously but don't block
+                    try:
+                        loop.run_in_executor(None, _run_routines)
+                    except Exception as e:
+                        logger.debug(f"Routine ticker encountered error: {e}")
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    logger.debug(f"Routine ticker loop error: {e}")
+
+        self._routine_ticker_task = asyncio.create_task(_tick(), name="routine-ticker")
+
+    def _stop_routine_ticker(self) -> None:
+        """Stop the routine ticker task if running."""
+        if self._routine_ticker_task is not None:
+            self._routine_ticker_task.cancel()
+            self._routine_ticker_task = None
+
     async def abort(self) -> None:
         """Send an abort message through the daemon socket.
 
@@ -228,6 +327,16 @@ class Daemon:
                 logger.debug("Worker process %d already gone", self._worker_pid)
             except Exception as e:
                 logger.debug("Failed to kill worker %d: %s", self._worker_pid, e)
+
+        # Clean up the active worker PID file (missing_ok=True so it's idempotent)
+        try:
+            from pathlib import Path
+            from os import expanduser
+            pid_file = Path(expanduser("~/.loki/active_worker.pid"))
+            if pid_file.exists():
+                pid_file.unlink(missing_ok=True)
+        except Exception:
+            pass
 
         if self._server is None:
             return

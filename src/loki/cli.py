@@ -630,10 +630,107 @@ def main() -> None:
             from .core.hud_bus import get_hud_bus
             bus = get_hud_bus()
             bus.emit_status(state_str, label)
+            # Also write NDJSON event to hud.log
+            import os
+            hud_log = os.path.expanduser("~/.loki/hud.log")
+            event_line = f'{{\n  "type": "status",\n  "state": "{state_str}",\n  "label": "{label}"\n}}\n'
+            try:
+                with open(hud_log, "a") as f:
+                    f.write(event_line)
+            except Exception:
+                pass
             print(f"HUD emit: state={state_str}, label=\"{label}\"")
             sys.exit(0)
         else:
             print(f"Unknown hud subcommand: {sub}", file=sys.stderr)
+            sys.exit(1)
+    elif command == "routine":
+        # subcommand: routine add/list/pause/resume/delete/run
+        if len(sys.argv) < 3:
+            print("Usage: loki routine <add|list|pause|resume|delete|run> [args...]", file=sys.stderr)
+            sys.exit(1)
+        sub = sys.argv[3]
+        if sub == "add":
+            if len(sys.argv) < 7:
+                print("Usage: loki routine add \"NAME\" \"KIND\" \"SCHEDULE\" [PAYLOAD_TEXT]", file=sys.stderr)
+                sys.exit(1)
+            name = sys.argv[4]
+            kind = sys.argv[5]
+            schedule = sys.argv[6]
+            payload_text = sys.argv[7] if len(sys.argv) > 7 else ""
+            sys.exit(add_routine_cli(name=name, kind=kind, schedule=schedule, payload_text=payload_text))
+        elif sub == "list":
+            from .core.routines import RoutineStore
+            routines = RoutineStore.list(enabled_only=True)
+            if not routines:
+                print("No enabled routines found.")
+                sys.exit(0)
+            print(f"{'ID':>5} {'NAME':<30} {'KIND':<12} {'SCHEDULE':<25} {'NEXT_RUN':<20}")
+            print("-" * 95)
+            for r in routines:
+                next_run = r.get("next_run_at", "N/A") or "N/A"
+                print(f"{r['id']:>5} {r['name']:<30} {r['kind']:<12} {r['schedule_expr']:<25} {str(next_run):<20}")
+            sys.exit(0)
+        elif sub == "pause":
+            if len(sys.argv) < 5:
+                print("Usage: loki routine pause <ID>", file=sys.stderr)
+                sys.exit(1)
+            routine_id = int(sys.argv[4])
+            from .core.routines import RoutineStore
+            if RoutineStore.pause(routine_id):
+                print(f"✅ Paused routine {routine_id}")
+            else:
+                print(f"❌ Routine {routine_id} not found")
+            sys.exit(0)
+        elif sub == "resume":
+            if len(sys.argv) < 5:
+                print("Usage: loki routine resume <ID>", file=sys.stderr)
+                sys.exit(1)
+            routine_id = int(sys.argv[4])
+            from .core.routines import RoutineStore
+            if RoutineStore.resume(routine_id):
+                print(f"✅ Resumed routine {routine_id}")
+            else:
+                print(f"❌ Routine {routine_id} not found")
+            sys.exit(0)
+        elif sub == "delete":
+            if len(sys.argv) < 5:
+                print("Usage: loki routine delete <ID>", file=sys.stderr)
+                sys.exit(1)
+            routine_id = int(sys.argv[4])
+            from .core.routines import RoutineStore
+            if RoutineStore.delete(routine_id):
+                print(f"✅ Deleted routine {routine_id}")
+            else:
+                print(f"❌ Routine {routine_id} not found")
+            sys.exit(0)
+        elif sub == "run":
+            from .core.daemon import get_daemon
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                daemon = loop.run_until_complete(get_daemon())
+                # The daemon's ticker will handle running due routines
+                # For CLI, we can also run due routines directly
+                from .core.routines import run_due_routines
+                results = run_due_routines()
+                for r in results:
+                    if r.get("status") == "approval_requested":
+                        print(f"🔔 Reminder due: {r['name']} - {r['result']}")
+                    elif r.get("status") == "auto_denied":
+                        print(f"🚫 Auto-denied: {r['name']} - {r['result']}")
+                    elif r.get("status") == "error":
+                        print(f"❌ Error running routine {r['id']}: {r['result']}")
+                    else:
+                        print(f"📋 Ran routine {r['id']}: {r['name']} - status={r['status']}")
+            except Exception as e:
+                print(f"Error running due routines: {e}", file=sys.stderr)
+                sys.exit(1)
+            finally:
+                loop.close()
+            sys.exit(0)
+        else:
+            print(f"Unknown routine subcommand: {sub}", file=sys.stderr)
             sys.exit(1)
     elif command == "dataset":
         # subcommand: dataset stats|export [--include-seed]

@@ -366,7 +366,8 @@ def main() -> None:
         print(
             "Usage: loki <doctor|prefs show|prefs add KEY VALUE|prompt [TEXT]|"
             "start|stop|status|memory store|memory recall|memory history|"
-            "do --plan \"<task>\"|do \"<task>\"|voice say TEXT [--voice VISTA]|voice listen>",
+            "do --plan \"<task>\"|do \"<task>\"|voice say TEXT [--voice VISTA]|voice listen|"
+            "simulate [--mode demo|live-apps|full] [--max-apps N]>",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -439,6 +440,27 @@ def main() -> None:
             else:
                 print(f"\n⚠️  Task ended with status: {status}")
             sys.exit(0 if result.get("status") != "circuit_breaker" else 1)
+    elif command == "simulate":
+        # Usage: loki simulate [--mode demo|live-apps|full] [--max-apps N] [--live-llm N]
+        mode = "demo"
+        max_apps = 25
+        live_llm = 0
+        if "--mode" in sys.argv:
+            idx = sys.argv.index("--mode")
+            if idx + 1 < len(sys.argv):
+                mode = sys.argv[idx + 1]
+        if "--max-apps" in sys.argv:
+            idx = sys.argv.index("--max-apps")
+            if idx + 1 < len(sys.argv):
+                max_apps = int(sys.argv[idx+1])
+        if "--live-llm" in sys.argv:
+            idx = sys.argv.index("--live-llm")
+            if idx + 1 < len(sys.argv):
+                live_llm = int(sys.argv[idx+1])
+        
+        from .sim.simulator import simulate
+        simulate(mode=mode, max_apps=max_apps, live_llm=live_llm)
+        sys.exit(0)
     elif command == "watch":
         # subcommand: watch start|stop|status
         if len(sys.argv) < 3:

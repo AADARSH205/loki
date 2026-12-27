@@ -208,6 +208,14 @@ def emit_abort() -> bool:
     return get_hud_bus().emit_abort()
 
 
+def emit_reply(req_id: str, approved: bool, reply_text: str = "") -> bool:
+    """Emit a reply event via the module-level ``HUDBus``.
+
+    Returns ``True`` if sent, ``False`` if silently no-op.
+    """
+    return get_hud_bus().emit_reply(req_id, approved, reply_text)
+
+
 # Compatibility: keep old function-names working as aliases
 emit_status.__doc__ = """Deprecated: use ``emit_status()`` or ``HUDBus.emit_status()``."""
 emit_abort.__doc__ = """Deprecated: use ``emit_abort()`` or ``HUDBus.emit_abort()``."""

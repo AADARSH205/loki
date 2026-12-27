@@ -1,0 +1,55 @@
+{
+  "name": "loki",
+  "version": "1.0.0",
+  "description": "Loki is a macOS-native voice assistant that runs locally on your Mac. It listens for a wake word, processes your speech, and can also execute tasks on your computer through a command-line agent loop.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AADARSH205/loki.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/AADARSH205/loki/issues"
+  },
+  "homepage": "https://github.com/AADARSH205/loki#readme",
+  "dependencies": {
+    "@composio/core": "^0.36.0",
+    "@tailwindcss/postcss": "^4.3.5",
+    "3d-force-graph": "^1.81.9",
+    "better-sqlite3": "^13.2.0",
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.2",
+    "lucide-react": "^1.96.0",
+    "mammoth": "^1.13.1",
+    "next": "^16.5.3",
+    "openai": "^7.82.1",
+    "playwright-core": "^1.66.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0",
+    "recharts": "^3.11.3",
+    "remark-gfm": "^4.0.1",
+    "sharp": "^0.35.6",
+    "sonner": "^2.0.8",
+    "tailwindcss": "^4.3.5",
+    "three": "^0.188.0",
+    "unpdf": "^3.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "typescript": "7.1.2"
+  }
+}

@@ -2,3 +2,7 @@ __pycache__/
 *.env
 bin/loki-ax
 dist/
+.env.local
+node_modules/
+.next/
+data/

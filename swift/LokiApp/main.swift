@@ -9,6 +9,10 @@ enum HUDEvent {
     case reply(state: String, label: String, text: String)
     case approvalRequest(id: String, command: String, reason: String)
     case abort
+    case stage(active: Bool, greeting: String)
+    case audio_level(level: Double, speaking: Bool)
+    case transcript(role: String, text: String)
+    case widget(title: String, subtitle: String, rows: [[String: String]], media_url: String, media_title: String)
 }
 
 // MARK: - POSIX Unix Socket Server (~/.loki/hud.sock)

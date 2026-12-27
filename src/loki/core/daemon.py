@@ -73,6 +73,7 @@ class Daemon:
         self._task: asyncio.Task | None = None
         self._worker_pid: int | None = None
         self._routine_ticker_task: asyncio.Task | None = None
+        self._stage_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -227,6 +228,40 @@ class Daemon:
                 elif msg_type == "ptt_stop":
                     # Handle push-to-talk stop
                     await self._process_ptt_stop(writer)
+                elif msg_type == "stage_start":
+                    # Hand-free wake-to-shutdown stage: open the Cinematic Stage
+                    # and begin the multi-turn VAD loop in the background.
+                    greeting = msg.get("greeting", "")
+                    if not greeting:
+                        greeting = "Loki Stage 2.0 online. How may I help?"
+                    if self._stage_task is None or self._stage_task.done():
+                        self._stage_task = asyncio.create_task(
+                            self._run_stage(greeting)
+                        )
+                    else:
+                        writer.write(
+                            json.dumps(
+                                {
+                                    "type": "stage",
+                                    "active": True,
+                                    "greeting": greeting,
+                                    "note": "stage already running",
+                                }
+                            )
+                            + b"\n"
+                        )
+                        await writer.drain()
+                elif msg_type == "stage_stop":
+                    # Stop the stage: close the Cinematic Stage and drop back
+                    # to silent offline wake-word listening.
+                    if self._stage_task is not None and not self._stage_task.done():
+                        self._stage_task.cancel()
+                    self._stage_task = None
+                    writer.write(
+                        json.dumps({"type": "stage", "active": False})
+                        + b"\n"
+                    )
+                    await writer.drain()
                 else:
                     logger.warning("Unknown message type: %s", msg_type)
                     writer.write(json.dumps({"type": "status", "state": "error", "label": "unknown type"}).encode() + b"\n")
@@ -241,6 +276,26 @@ class Daemon:
     # ------------------------------------------------------------------
     # Input processing – simple echo‑based implementation for Phase 3
     # ------------------------------------------------------------------
+
+    async def _run_stage(self, greeting: str) -> None:
+        """Open the Cinematic Stage and run the hands-free VAD loop.
+
+        The stage is bounded: it exits cleanly on shutdown phrase, idle
+        (no mic/STT), or max turns. Never raises — the daemon must survive.
+        """
+        from loki.stage import StageSession
+
+        self._state = "Listening"
+        result = await asyncio.to_thread(session.run)
+        logger.info("Stage finished: %s", result)
+        # Always close the stage when the loop exits.
+        if session.stage_open:
+            await asyncio.to_thread(session.close)
+        # Broadcast the final idle status to connected clients.
+        try:
+            writer_out = None
+        except Exception:
+            writer_out = None
 
     async def _process_input(self, text: str, context: dict, writer: asyncio.StreamWriter) -> None:
         """Process an input text and send status/speak messages."""

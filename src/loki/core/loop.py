@@ -24,6 +24,12 @@ from loki.tools.os_shell import run_shell, run_applescript, run_python
 from loki.tools.web import web_search, web_read, browser_open, browser_act
 from loki.tools.screen import ui_inspect, ui_click, ui_type, ui_vision_locate
 from loki.tools.builder import build_project, rollback_project
+from loki.tools.environment import (
+    get_weather,
+    get_marine_tides,
+    run_environment_tool,
+    show_weather_map,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +92,12 @@ def _call_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
         "5. web_read: {\"url\": \"page URL\"}",
         "6. browser_open: {\"url\": \"page URL\", \"headless\": false}",
         "7. browser_act: {\"action\": \"click|type|scroll|press\", \"target\": 1|2|...|\"selector\", \"text\": \"text for type\"}",
+        "8. get_weather: {\"location\": \"auto|<city>\"}  (live temp/conditions/high-low widget)",
+        "9. show_weather_map: {\"location\": \"auto|<city>\"}  (live Windy map widget with media_url)",
+        "10. get_marine_tides: {\"location\": \"auto|<city>\"}  (waves/swell/sea surface, keeps media_url)",
+        "8. get_weather: {\"location\": \"auto|<city>\"}",
+        "9. show_weather_map: {\"location\": \"auto|<city>\"}",
+        "10. get_marine_tides: {\"location\": \"auto|<city>\"}",
         "",
         "RETURN FORMAT (MUST be strict JSON, no surrounding text):",
         "{{'action': 'tool', 'name': '<tool_name>', 'args': <args_dict>}}",
@@ -121,6 +133,23 @@ def _call_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
     # Local model mock (no API keys configured) — use keyword-based routing
     # that can generate proper tool calls for simple tasks
     return _mock_llm_json(task, prior_outputs)
+
+
+def _extract_location(task: str) -> str:
+    """Best-effort city extraction from a free-text task (e.g. 'weather in Tokyo')."""
+    import re
+
+    patterns = [
+        r"\b(?:in|at|for|of)\s+([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)*)",
+        r"\b(?:weather|forecast)\s+(?:in|at|for)\s+([A-Za-z .'-]+)",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, task)
+        if m:
+            candidate = m.group(1).strip().strip(",.;")
+            if candidate and len(candidate) > 1:
+                return candidate
+    return ""
 
 
 def _mock_llm_json(task: str, prior_outputs: str = "") -> str:
@@ -162,6 +191,28 @@ def _mock_llm_json(task: str, prior_outputs: str = "") -> str:
             "action": "tool",
             "name": "run_shell",
             "args": {"cmd": f"ls -1 | head -20"},
+        })
+
+    # Environment / weather tools (keyless Open-Meteo)
+    if any(kw in lower for kw in ["tide", "tides", "marine", "waves", "swell", "sea temperature", "sea-surface"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "get_marine_tides",
+            "args": {"location": _extract_location(task) or "auto"},
+        })
+
+    if any(kw in lower for kw in ["weather map", "weathermap", "windy", "live map", "weather radar"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "show_weather_map",
+            "args": {"location": _extract_location(task) or "auto"},
+        })
+
+    if any(kw in lower for kw in ["weather", "forecast", "temperature", "rain", "sunny", "humid", "wind"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "get_weather",
+            "args": {"location": _extract_location(task) or "auto"},
         })
 
     # Detect OS/architecture via shell
@@ -246,6 +297,28 @@ def _mock_llm_json(task: str, tool_schemas: str, prior_outputs: str = "") -> str
             "action": "tool",
             "name": "run_shell",
             "args": {"cmd": f"ls -1 | head -20"},
+        })
+
+    # Environment / weather tools (keyless Open-Meteo)
+    if any(kw in lower for kw in ["tide", "tides", "marine", "waves", "swell", "sea temperature", "sea-surface"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "get_marine_tides",
+            "args": {"location": _extract_location(task) or "auto"},
+        })
+
+    if any(kw in lower for kw in ["weather map", "weathermap", "windy", "live map", "weather radar"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "show_weather_map",
+            "args": {"location": _extract_location(task) or "auto"},
+        })
+
+    if any(kw in lower for kw in ["weather", "forecast", "temperature", "rain", "sunny", "humid", "wind"]):
+        return json.dumps({
+            "action": "tool",
+            "name": "get_weather",
+            "args": {"location": _extract_location(task) or "auto"},
         })
 
     # Detect OS/architecture via shell
@@ -552,6 +625,10 @@ class AgentLoop:
             prompt = tool_args.get("prompt", "")
             image_path = tool_args.get("image_path", "")
             return ui_vision_locate(prompt=prompt, image_path=image_path)
+        if tool_name in ("get_weather", "show_weather_map", "get_marine_tides"):
+            # Real-time, keyless Open-Meteo tools (weather / live map / tides).
+            # They push glassmorphic widgets to the Cinematic Stage HUD.
+            return run_environment_tool(tool_name, tool_args)
         # Fallback: treat as shell command
         return run_shell(tool_name)
 

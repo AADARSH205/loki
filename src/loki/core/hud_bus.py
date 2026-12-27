@@ -164,6 +164,58 @@ class HUDBus:
         }
         return self.emit(payload)
 
+    def emit_stage_mode(self, active: bool, greeting: str = "") -> bool:
+        """Emit a ``stage`` event toggling the Cinematic Stage in Loki.app.
+
+        ``active=True`` opens the stage (optionally with a spoken greeting);
+        ``active=False`` closes it.
+
+        Returns ``True`` if sent, ``False`` if silently no-op.
+        """
+        return self.emit({"type": "stage", "active": bool(active), "greeting": greeting or ""})
+
+    def emit_transcript(self, role: str, text: str) -> bool:
+        """Emit a ``transcript`` event (user or assistant turn) to the HUD."""
+        return self.emit({"type": "transcript", "role": role, "text": text})
+
+    def emit_audio_level(self, level: float, speaking: bool = True) -> bool:
+        """Emit an audio level (0.0–1.0 RMS) for orb animation."""
+        try:
+            clamped = float(level)
+        except (TypeError, ValueError):
+            clamped = 0.0
+        clamped = max(0.0, min(1.0, clamped))
+        return self.emit({"type": "audio_level", "level": clamped, "speaking": bool(speaking)})
+
+    def emit_widget(
+        self,
+        title: str,
+        subtitle: str = "",
+        rows: list | None = None,
+        media_url: str | None = None,
+        media_title: str = "",
+    ) -> bool:
+        """Emit a glassmorphic widget card (optionally with a media pane).
+
+        ``media_url`` must be a valid ``https://`` URL or it is ignored so the
+        widget docks over the orb instead of cross-fading into a webview.
+        """
+        if media_url is not None:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(str(media_url))
+            if parsed.scheme != "https" or not parsed.netloc:
+                media_url = None
+        payload = {
+            "type": "widget",
+            "title": title or "",
+            "subtitle": subtitle or "",
+            "rows": rows or [],
+            "media_url": media_url,
+            "media_title": media_title or "",
+        }
+        return self.emit(payload)
+
     def start(self) -> None:
         """No-op for compatibility; the bus starts automatically on first emit.
 
@@ -214,6 +266,71 @@ def emit_reply(req_id: str, approved: bool, reply_text: str = "") -> bool:
     Returns ``True`` if sent, ``False`` if silently no-op.
     """
     return get_hud_bus().emit_reply(req_id, approved, reply_text)
+
+
+# ── Cinematic Stage Mode helpers ─────────────────────────────────────────────
+
+def emit_stage_mode(active: bool, greeting: str = "") -> bool:
+    """Emit a ``stage`` event that toggles the Cinematic Stage in Loki.app.
+
+    ``active=True`` opens the stage with an optional spoken greeting; passing
+    ``False`` (or emitting ``{"type": "stage", "active": false}``) closes it.
+
+    Returns ``True`` if the event was sent, ``False`` if silently no-op
+    (socket unavailable).
+    """
+    return get_hud_bus().emit_stage_mode(active, greeting)
+
+
+def emit_transcript(role: str, text: str) -> bool:
+    """Emit a ``transcript`` event (user or assistant turn) to the HUD.
+
+    Parameters
+    ----------
+    role:
+        ``"user"`` or ``"assistant"``.
+    text:
+        The transcribed/LLM-generated text to display in the stage caption.
+    """
+    return get_hud_bus().emit_transcript(role, text)
+
+
+def emit_audio_level(level: float, speaking: bool = True) -> bool:
+    """Emit a real-time audio level (0.0–1.0 RMS) driving the orb animation.
+
+    The HUD orb expands its radius and filament density with this value so the
+    mesh "swells" while Loki is speaking or the mic is hot.
+    """
+    return get_hud_bus().emit_audio_level(level, speaking)
+
+
+def emit_widget(
+    title: str,
+    subtitle: str = "",
+    rows: list | None = None,
+    media_url: str | None = None,
+    media_title: str = "",
+) -> bool:
+    """Emit a glassmorphic widget card to the Cinematic Stage.
+
+    Parameters
+    ----------
+    title:
+        Card heading (e.g. "CURRENT CONDITIONS").
+    subtitle:
+        Optional smaller line (e.g. "Mumbai · Thu, 27 Dec").
+    rows:
+        Optional list of row dicts such as ``{"icon": "arrow.up", "label":
+        "High", "value": "11:09 PM", "detail": "9.7 ft"}``.
+    media_url:
+        Optional https URL. When valid, the stage cross-fades the orb behind a
+        live ``WKWebView`` pane; otherwise the widget docks over the orb.
+    media_title:
+        Header shown over the media pane (e.g. "LIVE WIND · MUMBAI").
+    """
+    return get_hud_bus().emit_widget(
+        title, subtitle, rows, media_url, media_title
+    )
 
 
 # Compatibility: keep old function-names working as aliases
